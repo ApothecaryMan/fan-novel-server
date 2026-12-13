@@ -353,14 +353,18 @@ describe('plan matrix', () => {
       const res = await pull(flagged);
       expect(res.status).toBe(200);
       const body: any = await res.json();
-      expect(Object.keys(body.stats).sort()).toEqual([...FREE_STATS_KEYS].sort());
+      expect(Object.keys(body.stats).sort()).toEqual([
+        'currentStreakDays', 'level', 'levelProgress', 'longestStreakDays', 'totalSecondsRead', 'uniqueInAppCompletedChapters',
+      ]);
       expect(body.stats).toMatchObject({ currentStreakDays: 0, longestStreakDays: 0 });
     }
     const viaQuery = await post('/sync/pull?readingStatsFreeStreaks=1', {
       syncVersion: 2, user: { externalId: SUBJECT },
     });
     expect(viaQuery.status).toBe(200);
-    expect(Object.keys(((await viaQuery.json()) as any).stats).sort()).toEqual([...FREE_STATS_KEYS].sort());
+    expect(Object.keys(((await viaQuery.json()) as any).stats).sort()).toEqual([
+      'currentStreakDays', 'level', 'levelProgress', 'longestStreakDays', 'totalSecondsRead', 'uniqueInAppCompletedChapters',
+    ]);
   });
 
   it('treats an unrecognized streak flag value as off on query, 400 in body', async () => {
@@ -502,7 +506,9 @@ describe('v2 pull exposes the derived projection only', () => {
     const body: any = await (await pull({
       syncVersion: 2, user: { externalId: SUBJECT }, readingStatsFreeStreaks: 1,
     })).json();
-    expect(Object.keys(body.stats).sort()).toEqual([...FREE_STATS_KEYS].sort());
+    expect(Object.keys(body.stats).sort()).toEqual([
+      'currentStreakDays', 'level', 'levelProgress', 'longestStreakDays', 'totalSecondsRead', 'uniqueInAppCompletedChapters',
+    ]);
     expect(body.stats).toMatchObject({ currentStreakDays: 0, longestStreakDays: 0 });
   });
 
@@ -589,7 +595,7 @@ describe('GET /users/me/profile?readingStatsVersion=2', () => {
     }).sort());
   });
 
-  it('adds the authoritative plan and exactly the old 4-key Free readingStats', async () => {
+  it('adds the authoritative plan and the Free readingStats with activity counts', async () => {
     await seedUser(SUBJECT, { readingStatsPlan: 'free' });
     const res = await app.request('/users/me/profile?readingStatsVersion=2', {
       headers: { Authorization: `Bearer ${token}` },
@@ -599,12 +605,14 @@ describe('GET /users/me/profile?readingStatsVersion=2', () => {
     expect(body.readingStatsVersion).toBe(2);
     expect(body.plan).toBe('free');
     expect(Object.keys(body.readingStats).sort()).toEqual([
+      'commentsWritten',
       'level',
       'levelProgress',
+      'ratingsGiven',
       'totalSecondsRead',
       'uniqueInAppCompletedChapters',
     ]);
-    expect(body.readingStats).toEqual({ level: 1, levelProgress: 0, totalSecondsRead: 0, uniqueInAppCompletedChapters: 0 });
+    expect(body.readingStats).toEqual({ level: 1, levelProgress: 0, totalSecondsRead: 0, uniqueInAppCompletedChapters: 0, commentsWritten: 0, ratingsGiven: 0 });
     // Plan-scoped means plan-scoped: the identity fields, the plan, the
     // entitlement clock that governs it, the version and the Free stats —
     // nothing else at the top level. `planExpiresAt` belongs here because it is

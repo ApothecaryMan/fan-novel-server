@@ -1,8 +1,8 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { and, desc, eq, inArray, lt, or, sql } from 'drizzle-orm';
-import { db, isDbAvailable } from '../database/db.js';
-import { chapters, commentVotes, comments, novels, subscriptionEvents, users } from '../database/schema.js';
+import { db, isDbAvailable, noteDbFailure } from '../database/db.js';
+import { chapters, commentVotes, comments, novels, subscriptionEvents, userExternalComments, userNovelRatings, users } from '../database/schema.js';
 import { requireAuth, optionalAuth } from '../middleware/auth.js';
 import { getEnv } from '../config/env.js';
 import { findMemoryUser } from './auth.js';
@@ -193,6 +193,45 @@ async function auditNaturalExpiry(row: {
   }
 }
 
+export const SERVER_NOVEL_SOURCE_ID = 'internal:published';
+
+export interface ActivityCounts {
+  commentsWritten: number;
+  ratingsGiven: number;
+}
+
+async function safeCount(run: () => Promise<unknown>): Promise<number> {
+  try {
+    const rows = await run() as Array<{ total?: unknown; value?: unknown; count?: unknown }> | null;
+    const raw = rows?.[0]?.total ?? rows?.[0]?.value ?? rows?.[0]?.count ?? 0;
+    const n = Number(raw);
+    return Number.isSafeInteger(n) && n >= 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export async function loadActivityCounts(userId: string): Promise<ActivityCounts> {
+  const [serverComments, externalComments, ratingsGiven] = await Promise.all([
+    safeCount(() => db.select({ total: sql<number>`COUNT(*)` }).from(comments).where(and(eq(comments.userId, userId), eq(comments.status, 'visible')))),
+    safeCount(() => db.select({ total: sql<number>`COUNT(*)` }).from(userExternalComments).where(eq(userExternalComments.userId, userId))),
+    safeCount(() => db.select({ total: sql<number>`COUNT(*)` }).from(userNovelRatings).where(eq(userNovelRatings.userId, userId))),
+  ]);
+  return { commentsWritten: serverComments + externalComments, ratingsGiven };
+}
+
+const commentActivityBodySchema = z.object({
+  sourceId: z.string().trim().min(1).max(100),
+  novelId: z.string().trim().min(1).max(100),
+  clientEventId: z.string().trim().min(1).max(128),
+}).strict();
+
+const novelRatingBodySchema = z.object({
+  sourceId: z.string().trim().min(1).max(100),
+  novelId: z.string().trim().min(1).max(100),
+  rating: z.number().int().min(1).max(5),
+}).strict();
+
 // GET /api/v1/users/me/profile — single-request account screen payload.
 // Level uses the exact app table (active minutes); full lists stay in sync/pull.
 // The cache header is set BEFORE requireAuth so even the unauthenticated 401 is
@@ -263,12 +302,15 @@ profileRouter.get('/me/profile', async (c, next) => {
           plan,
           planExpiresAt,
           readingStatsVersion: version.version,
-          readingStats: proProjection(await loadProStats(row.id, {
-            year: Number.isSafeInteger(yearRaw) && yearRaw >= 1 && yearRaw <= 9999 ? yearRaw : undefined,
-            asOfDay: asOfDay ?? undefined,
-            tz: viewerTz.tz,
-            tzOffsetMinutes: viewerTz.tzOffsetMinutes,
-          })),
+          readingStats: proProjection({
+            ...(await loadProStats(row.id, {
+              year: Number.isSafeInteger(yearRaw) && yearRaw >= 1 && yearRaw <= 9999 ? yearRaw : undefined,
+              asOfDay: asOfDay ?? undefined,
+              tz: viewerTz.tz,
+              tzOffsetMinutes: viewerTz.tzOffsetMinutes,
+            })),
+            ...(await loadActivityCounts(row.id)),
+          }),
         });
       }
       const viewerTz = parseReadingTzQuery({
@@ -295,7 +337,7 @@ profileRouter.get('/me/profile', async (c, next) => {
         plan,
         planExpiresAt,
         readingStatsVersion: version.version,
-        readingStats: freeProjection(freeStats),
+        readingStats: freeProjection({ ...freeStats, ...(await loadActivityCounts(row.id)) }),
       });
     }
 
@@ -365,6 +407,70 @@ profileRouter.get('/me/profile', async (c, next) => {
     // global storage breaker and take every write surface offline with it.
     console.warn(JSON.stringify({ event: 'profile.storage', requestId: c.get('requestId') ?? 'no-id', outcome: 'unavailable' }));
     return c.json({ error: 'account storage unavailable' }, 503);
+  }
+});
+
+profileRouter.post('/me/activity/comment', requireAuth, async (c) => {
+  c.header('Cache-Control', 'private, no-store');
+  const sub = String(c.get('authUser')?.sub ?? '');
+  if (!sub) return c.json({ success: false, code: 'unauthorized', error: 'account not found' }, 401);
+  if (!isDbAvailable()) return c.json({ success: false, code: 'storage_unavailable', error: 'account storage unavailable' }, 503);
+  const body = await c.req.json().catch(() => null);
+  const parsed = commentActivityBodySchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ success: false, code: 'invalid_request', error: 'invalid request', issues: parsed.error.issues }, 400);
+  }
+  const { sourceId, novelId, clientEventId } = parsed.data;
+  if (sourceId === SERVER_NOVEL_SOURCE_ID) {
+    return c.json({ success: false, code: 'invalid_source', error: 'internal:published comments are counted from server comments' }, 400);
+  }
+  try {
+    const [row] = await db.select({ id: users.id }).from(users).where(eq(users.externalId, sub)).limit(1);
+    if (!row) return c.json({ success: false, code: 'unauthorized', error: 'account not found' }, 401);
+    await db.insert(userExternalComments).values({
+      userId: row.id,
+      sourceId,
+      novelId,
+      clientEventId,
+    }).onConflictDoNothing({ target: [userExternalComments.userId, userExternalComments.clientEventId] });
+    const { commentsWritten } = await loadActivityCounts(row.id);
+    return c.json({ success: true, commentsWritten });
+  } catch {
+    console.warn(JSON.stringify({ event: 'profile.activity_comment', requestId: c.get('requestId') ?? 'no-id', outcome: 'unavailable' }));
+    noteDbFailure();
+    return c.json({ success: false, code: 'storage_unavailable', error: 'account storage unavailable' }, 503);
+  }
+});
+
+profileRouter.put('/me/ratings', requireAuth, async (c) => {
+  c.header('Cache-Control', 'private, no-store');
+  const sub = String(c.get('authUser')?.sub ?? '');
+  if (!sub) return c.json({ success: false, code: 'unauthorized', error: 'account not found' }, 401);
+  if (!isDbAvailable()) return c.json({ success: false, code: 'storage_unavailable', error: 'account storage unavailable' }, 503);
+  const body = await c.req.json().catch(() => null);
+  const parsed = novelRatingBodySchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ success: false, code: 'invalid_request', error: 'invalid request', issues: parsed.error.issues }, 400);
+  }
+  const { sourceId, novelId, rating } = parsed.data;
+  try {
+    const [row] = await db.select({ id: users.id }).from(users).where(eq(users.externalId, sub)).limit(1);
+    if (!row) return c.json({ success: false, code: 'unauthorized', error: 'account not found' }, 401);
+    await db.insert(userNovelRatings).values({
+      userId: row.id,
+      sourceId,
+      novelId,
+      rating,
+    }).onConflictDoUpdate({
+      target: [userNovelRatings.userId, userNovelRatings.sourceId, userNovelRatings.novelId],
+      set: { rating: sql`excluded.rating`, updatedAt: sql`now()` },
+    });
+    const { ratingsGiven } = await loadActivityCounts(row.id);
+    return c.json({ success: true, rating, ratingsGiven });
+  } catch {
+    console.warn(JSON.stringify({ event: 'profile.rating', requestId: c.get('requestId') ?? 'no-id', outcome: 'unavailable' }));
+    noteDbFailure();
+    return c.json({ success: false, code: 'storage_unavailable', error: 'account storage unavailable' }, 503);
   }
 });
 

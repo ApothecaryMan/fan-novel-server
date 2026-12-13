@@ -162,6 +162,13 @@
       "when": 1794032776452,
       "tag": "0022_amused_smiling_tiger",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1797185844939,
+      "tag": "0023_activity_stats",
+      "breakpoints": true
     }
   ]
 }

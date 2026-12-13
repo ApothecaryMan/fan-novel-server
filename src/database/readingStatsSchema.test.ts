@@ -8,7 +8,9 @@ import {
   readingNovels,
   readingSessions,
   subscriptionEvents,
+  userExternalComments,
   userLibrary,
+  userNovelRatings,
   users,
 } from './schema.js';
 
@@ -251,6 +253,24 @@ describe('reading statistics database schema', () => {
       viewer_key: column('varchar(64)', true),
       last_viewed_at: column('timestamp with time zone', true, { hasDefault: true }),
     });
+
+    expectColumns(userExternalComments, {
+      id: column('bigint', true, { primary: true, hasDefault: true, identity: 'always' }),
+      user_id: column('uuid', true),
+      source_id: column('varchar(100)', true),
+      novel_id: column('varchar(100)', true),
+      client_event_id: column('varchar(128)', true),
+      created_at: column('timestamp with time zone', true, { hasDefault: true }),
+    });
+
+    expectColumns(userNovelRatings, {
+      user_id: column('uuid', true),
+      source_id: column('varchar(100)', true),
+      novel_id: column('varchar(100)', true),
+      rating: column('smallint', true),
+      created_at: column('timestamp with time zone', true, { hasDefault: true }),
+      updated_at: column('timestamp with time zone', true, { hasDefault: true }),
+    });
   });
 
   it('keeps column uniqueness, check constraints, and foreign-key actions explicit', () => {
@@ -267,6 +287,10 @@ describe('reading statistics database schema', () => {
     expect(userChecks.users_reading_stats_plan_status_check).toMatch(
       /"reading_stats_plan_status" in \('free', 'active', 'expired', 'cancelled'\)/,
     );
+    expect(checksByName(userNovelRatings)).toEqual({
+      user_novel_ratings_rating_check: '"user_novel_ratings"."rating" BETWEEN 1 AND 5',
+    });
+    expect(checksByName(userExternalComments)).toEqual({});
     expect(checksByName(readingNovels)).toEqual({});
     const eventChecks = checksByName(subscriptionEvents);
     expect(Object.keys(eventChecks)).toEqual(['subscription_events_type_check']);
@@ -317,6 +341,19 @@ describe('reading statistics database schema', () => {
         onDelete: 'set null',
         onUpdate: 'no action',
       },
+    });
+    const externalFk = {
+      columns: ['user_id'],
+      foreignTable: 'users',
+      foreignColumns: ['id'],
+      onDelete: 'cascade',
+      onUpdate: 'no action',
+    };
+    expect(foreignKeysByName(userExternalComments)).toEqual({
+      user_external_comments_user_id_users_id_fk: externalFk,
+    });
+    expect(foreignKeysByName(userNovelRatings)).toEqual({
+      user_novel_ratings_user_id_users_id_fk: externalFk,
     });
     expect(foreignKeysByName(chapters)).toEqual({
       chapters_novel_id_novels_id_fk: {
@@ -373,6 +410,13 @@ describe('reading statistics database schema', () => {
       subscription_events_user_occurred_idx: { unique: false, columns: ['user_id', 'occurred_at', 'id'] },
       subscription_events_expired_unique_idx: { unique: true, columns: ['user_id', 'previous_expires_at'] },
     });
+    expect(indexesByName(userExternalComments)).toEqual({
+      user_external_comments_user_client_event_idx: { unique: true, columns: ['user_id', 'client_event_id'] },
+      user_external_comments_user_idx: { unique: false, columns: ['user_id'] },
+    });
+    expect(indexesByName(userNovelRatings)).toEqual({});
+    expect(getTableConfig(userNovelRatings).primaryKeys).toHaveLength(1);
+    expect(getTableConfig(userNovelRatings).primaryKeys[0].columns.map((c) => c.name)).toEqual(['user_id', 'source_id', 'novel_id']);
     expect(indexesByName(chapterViewDedup)).toEqual({
       chapter_view_dedup_pk: { unique: true, columns: ['novel_id', 'chapter_number', 'viewer_key'] },
       chapter_view_dedup_recent_idx: { unique: false, columns: ['last_viewed_at'] },

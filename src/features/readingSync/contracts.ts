@@ -184,6 +184,8 @@ const freeStatsShape = {
   uniqueInAppCompletedChapters: nonNegativeInteger(),
   currentStreakDays: nonNegativeInteger().optional(),
   longestStreakDays: nonNegativeInteger().optional(),
+  commentsWritten: nonNegativeInteger().optional(),
+  ratingsGiven: nonNegativeInteger().optional(),
 };
 
 const proStatsShape = {
@@ -203,6 +205,8 @@ const proStatsShape = {
   mostReadNovels: z.array(mostReadNovelSchema).max(100),
   mostReadNovelsTruncated: z.boolean(),
   completedNovels: z.array(completedNovelSchema).max(100),
+  commentsWritten: nonNegativeInteger().optional(),
+  ratingsGiven: nonNegativeInteger().optional(),
 };
 
 export const FREE_STATS_KEYS = keysOfShape(freeStatsShape);
@@ -721,6 +725,13 @@ export function freeProjection(input: FreeStats | ProStats): FreeStats {
   if (typeof longest === 'number' && Number.isSafeInteger(longest) && longest >= 0) {
     projected.longestStreakDays = longest;
   }
+  const activity = input as Partial<FreeStats> & Partial<ProStats>;
+  if (typeof activity.commentsWritten === 'number' && Number.isSafeInteger(activity.commentsWritten) && activity.commentsWritten >= 0) {
+    projected.commentsWritten = activity.commentsWritten;
+  }
+  if (typeof activity.ratingsGiven === 'number' && Number.isSafeInteger(activity.ratingsGiven) && activity.ratingsGiven >= 0) {
+    projected.ratingsGiven = activity.ratingsGiven;
+  }
   return projected;
 }
 
@@ -728,7 +739,7 @@ export const projectFreeStats = freeProjection;
 
 /** Serialize every approved Pro aggregate/data key without spreading input. */
 export function proProjection(input: ProStats): ProStats {
-  return {
+  const projected: ProStats = {
     asOfDay: input.asOfDay,
     level: input.level,
     tier: input.tier,
@@ -776,6 +787,13 @@ export function proProjection(input: ProStats): ProStats {
       return projected;
     }),
   };
+  if (typeof input.commentsWritten === 'number' && Number.isSafeInteger(input.commentsWritten) && input.commentsWritten >= 0) {
+    projected.commentsWritten = input.commentsWritten;
+  }
+  if (typeof input.ratingsGiven === 'number' && Number.isSafeInteger(input.ratingsGiven) && input.ratingsGiven >= 0) {
+    projected.ratingsGiven = input.ratingsGiven;
+  }
+  return projected;
 }
 
 export const projectProStats = proProjection;

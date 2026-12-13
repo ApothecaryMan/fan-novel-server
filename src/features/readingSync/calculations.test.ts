@@ -91,6 +91,8 @@ const validFreeStats = {
   uniqueInAppCompletedChapters: 1,
   currentStreakDays: 1,
   longestStreakDays: 1,
+  commentsWritten: 4,
+  ratingsGiven: 2,
 };
 
 const validProStats = {
@@ -119,6 +121,8 @@ const validProStats = {
   }],
   mostReadNovelsTruncated: false,
   completedNovels: [{ novelId: '42', title: 'Example Novel' }],
+  commentsWritten: 5,
+  ratingsGiven: 3,
 };
 
 const validFreePush = {
@@ -232,6 +236,8 @@ describe('reading sync v2 contracts', () => {
       'uniqueInAppCompletedChapters',
       'currentStreakDays',
       'longestStreakDays',
+      'commentsWritten',
+      'ratingsGiven',
     ]);
     expect(PRO_STATS_KEYS).toEqual([
       'asOfDay',
@@ -250,6 +256,8 @@ describe('reading sync v2 contracts', () => {
       'mostReadNovels',
       'mostReadNovelsTruncated',
       'completedNovels',
+      'commentsWritten',
+      'ratingsGiven',
     ]);
 
     expectExactKeys(validFreeSession, FREE_SESSION_KEYS);

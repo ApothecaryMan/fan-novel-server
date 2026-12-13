@@ -425,7 +425,39 @@ export const userEquipped = pgTable('user_equipped', {
   foreignKey({ columns: [t.userId, t.itemId], foreignColumns: [userInventory.userId, userInventory.itemId] }),
 ]);
 
-// 19. IAP purchases (server-verified, token dedup).
+// 19. External/extension comment events (achievement evidence only).
+// novelId has NO foreign key on purpose: extension novels never exist in the
+// server novels table. Server comments (internal:published) are counted from
+// `comments` directly and are rejected by the write endpoint so they cannot
+// double-count here.
+export const userExternalComments = pgTable('user_external_comments', {
+  id: bigserial('id').primaryKey(),
+  userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(),
+  sourceId: varchar('source_id', { length: 100 }).notNull(),
+  novelId: varchar('novel_id', { length: 100 }).notNull(),
+  clientEventId: varchar('client_event_id', { length: 128 }).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  userClientEventIdx: uniqueIndex('user_external_comments_user_client_event_idx').on(t.userId, t.clientEventId),
+  userIdx: index('user_external_comments_user_idx').on(t.userId),
+}));
+
+// 20. Per-user novel ratings for BOTH server and extension novels.
+// novelId has NO foreign key on purpose, for the same reason as above: the
+// PK (user_id, source_id, novel_id) is the distinct-rating identity.
+export const userNovelRatings = pgTable('user_novel_ratings', {
+  userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(),
+  sourceId: varchar('source_id', { length: 100 }).notNull(),
+  novelId: varchar('novel_id', { length: 100 }).notNull(),
+  rating: smallint('rating').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => [
+  primaryKey({ columns: [t.userId, t.sourceId, t.novelId] }),
+  check('user_novel_ratings_rating_check', sql`${t.rating} BETWEEN 1 AND 5`),
+]);
+
+// 21. IAP purchases (server-verified, token dedup).
 export const iapPurchases = pgTable('iap_purchases', {
   purchaseToken: varchar('purchase_token', { length: 255 }).primaryKey(),
   userId: uuid('user_id').references(() => users.id, { onDelete: 'restrict' }).notNull(),

@@ -1,7 +1,7 @@
 import { vi } from 'vitest';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { SQL } from 'drizzle-orm';
-import { comments, readingSessions, users } from '../database/schema.js';
+import { comments, readingSessions, userExternalComments, userNovelRatings, users } from '../database/schema.js';
 import { activityTierWindow } from '../features/readingSync/calculations.js';
 
 type Row = typeof users.$inferSelect;
@@ -29,12 +29,29 @@ export interface FakeHistorySeed {
   userId: string;
 }
 
+export interface FakeExternalCommentSeed {
+  userId: string;
+  sourceId?: string;
+  novelId?: string;
+  clientEventId?: string;
+}
+
+export interface FakeRatingSeed {
+  userId: string;
+  sourceId: string;
+  novelId: string;
+  rating: number;
+}
+
 export function identityDb() {
   const rows: Row[] = [];
   const commentRows: { userId: string | null; status: string; likesCount: number | null }[] = [];
   const sessionRows: { userId: string; seconds: number; readDay?: string; words?: number }[] = [];
   const libraryRows: { userId: string; deletedAt?: number | null }[] = [];
   const historyRows: { userId: string }[] = [];
+  const externalCommentRows: { userId: string; sourceId: string; novelId: string; clientEventId: string }[] = [];
+  const ratingRows: { userId: string; sourceId: string; novelId: string; rating: number; createdAt: Date; updatedAt: Date }[] = [];
+  let externalSeq = 0;
   let unavailable = false;
   let failure: unknown = null;
   let nextInsertError: unknown = null;
@@ -88,6 +105,27 @@ export function identityDb() {
       check();
       // Unmodeled reads answer `[]` (see the insert NOTE): a count/sum over a
       // table with no fixtures is legitimately zero.
+      const userIdFromCondition = (tableName: string): string | undefined => {
+        if (!condition) return undefined;
+        const parsed = dialect.sqlToQuery(condition);
+        const cols = [...parsed.sql.matchAll(new RegExp(`"${tableName}"\\.\"([a-z_]+)\"`, 'g'))].map((m) => m[1]);
+        const idx = cols.indexOf('user_id');
+        return idx >= 0 ? parsed.params[idx] as string : undefined;
+      };
+      const isCountSelect = fields !== null && typeof fields === 'object' && fields !== undefined &&
+        (['total', 'value', 'count'].some((k) => k in (fields as Record<string, unknown>)));
+      if (table === userExternalComments) {
+        const uid = userIdFromCondition('user_external_comments');
+        const mine = externalCommentRows.filter((r) => uid === undefined || r.userId === uid);
+        if (isCountSelect) return [{ total: mine.length, value: mine.length, count: mine.length }];
+        return mine;
+      }
+      if (table === userNovelRatings) {
+        const uid = userIdFromCondition('user_novel_ratings');
+        const mine = ratingRows.filter((r) => uid === undefined || r.userId === uid);
+        if (isCountSelect) return [{ total: mine.length, value: mine.length, count: mine.length }];
+        return mine;
+      }
       if (table === users) {
         // The resolver's OR probe (id/externalId) carries an ORDER BY that
         // ranks an id hit above an externalId-only hit. The fake honors the
@@ -159,6 +197,10 @@ export function identityDb() {
           const likesReceived = visible.reduce((sum, cm) => sum + (cm.likesCount ?? 0), 0);
           return [{ commentsCount, likesReceived }];
         }
+        if (fields !== null && typeof fields === 'object' && fields !== undefined &&
+          (['total', 'value', 'count'].some((k) => k in (fields as Record<string, unknown>)))) {
+          return [{ total: visible.length, value: visible.length, count: visible.length }];
+        }
         return visible;
       }
       if (table === readingSessions) {
@@ -194,8 +236,8 @@ export function identityDb() {
     };
     return builder;
   }
-  const insert = vi.fn((table: unknown) => ({ values: (value: Partial<Row> | Partial<Row>[]) => {
-    const execute = async () => {
+  const insert = vi.fn((table: unknown) => ({ values: (value: any) => {
+    const execute = async (): Promise<any> => {
       check();
       if (nextInsertError) { const error = nextInsertError; nextInsertError = null; throw error; }
       // NOTE: this fake models `users` only. A write to any other table is a
@@ -204,6 +246,25 @@ export function identityDb() {
       // quietly weakens every storage assertion downstream. Reads of unmodeled
       // tables DO return `[]` (see query()), because "no rows" is a legitimate
       // answer for a count/sum aggregate on a table with no fixtures.
+      if (table === userExternalComments) {
+        const v = value as any;
+        if (externalCommentRows.some((r) => r.userId === v.userId && r.clientEventId === v.clientEventId)) return [];
+        const row = { id: ++externalSeq, userId: v.userId, sourceId: v.sourceId, novelId: v.novelId, clientEventId: v.clientEventId, createdAt: new Date() };
+        externalCommentRows.push(row);
+        return [row];
+      }
+      if (table === userNovelRatings) {
+        const v = value as any;
+        const existing = ratingRows.find((r) => r.userId === v.userId && r.sourceId === v.sourceId && r.novelId === v.novelId);
+        if (existing) {
+          existing.rating = v.rating;
+          existing.updatedAt = new Date();
+          return [existing];
+        }
+        const row = { userId: v.userId, sourceId: v.sourceId, novelId: v.novelId, rating: v.rating, createdAt: new Date(), updatedAt: new Date() };
+        ratingRows.push(row);
+        return [row];
+      }
       if (table !== users) throw new Error('identityDb fake: unexpected insert into an unmodeled table');
       if (Array.isArray(value)) throw new Error('identityDb fake: multi-row users insert is not modeled');
       const row = { id: crypto.randomUUID(), email: null, googleSubject: null, externalId: null,
@@ -224,9 +285,13 @@ export function identityDb() {
         return [];
       }
     };
-    return { returning: execute, onConflictDoNothing: () => ({
+    return { returning: execute, onConflictDoUpdate: () => ({
       returning: execute,
-      then: (resolve: (value: Row[]) => unknown, reject?: (reason: unknown) => unknown) =>
+      then: (resolve: (value: any[]) => unknown, reject?: (reason: unknown) => unknown) =>
+        execute().then(resolve, reject),
+    }), onConflictDoNothing: () => ({
+      returning: execute,
+      then: (resolve: (value: any[]) => unknown, reject?: (reason: unknown) => unknown) =>
         conflictTolerant().then(resolve, reject),
     }) };
   } }));
@@ -268,16 +333,35 @@ export function identityDb() {
   function seedHistory(list: FakeHistorySeed[]) {
     for (const item of list) historyRows.push({ userId: item.userId });
   }
+  function seedExternalComments(list: FakeExternalCommentSeed[]) {
+    for (const item of list) {
+      const clientEventId = item.clientEventId ?? `seed-${++externalSeq}`;
+      if (externalCommentRows.some((r) => r.userId === item.userId && r.clientEventId === clientEventId)) continue;
+      externalCommentRows.push({
+        userId: item.userId,
+        sourceId: item.sourceId ?? 'ext:example',
+        novelId: item.novelId ?? 'ext-novel-1',
+        clientEventId,
+      });
+    }
+  }
+  function seedRatings(list: FakeRatingSeed[]) {
+    for (const item of list) {
+      const existing = ratingRows.find((r) => r.userId === item.userId && r.sourceId === item.sourceId && r.novelId === item.novelId);
+      if (existing) existing.rating = item.rating;
+      else ratingRows.push({ ...item, createdAt: new Date(), updatedAt: new Date() });
+    }
+  }
   return {
-    rows, commentRows, sessionRows, libraryRows, historyRows,
-    seedComments, seedSessions, seedLibrary, seedHistory, db: database,
+    rows, commentRows, sessionRows, libraryRows, historyRows, externalCommentRows, ratingRows,
+    seedComments, seedSessions, seedLibrary, seedHistory, seedExternalComments, seedRatings, db: database,
     isDbAvailable: () => !unavailable, noteDbFailure: vi.fn(),
     unavailable: (value: boolean) => { unavailable = value; },
     fail: (value: unknown) => { failure = value; },
     failNextInsert: (value: unknown) => { nextInsertError = value; },
     reset: () => {
       rows.length = 0; commentRows.length = 0; sessionRows.length = 0;
-      libraryRows.length = 0; historyRows.length = 0;
+      libraryRows.length = 0; historyRows.length = 0; externalCommentRows.length = 0; ratingRows.length = 0;
       unavailable = false; failure = null; nextInsertError = null;
       insert.mockClear(); update.mockClear(); database.select.mockClear();
     },

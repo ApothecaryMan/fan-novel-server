@@ -541,7 +541,7 @@ describe.skipIf(!url)('Free reading plan sync (isolated PostgreSQL)', () => {
     expect(events.filter((event) => event.type === 'expired')).toHaveLength(1);
   });
 
-  it('returns the authoritative plan and exactly the old 4-key Free stats', async () => {
+  it('returns the authoritative plan and the Free stats with activity counts', async () => {
     const { externalId, token } = await createUser();
     await freePush(externalId, [session()], token);
     const res = await app.request('/users/me/profile?readingStatsVersion=2', {
@@ -552,8 +552,10 @@ describe.skipIf(!url)('Free reading plan sync (isolated PostgreSQL)', () => {
     expect(body.plan).toBe('free');
     expect(body.readingStatsVersion).toBe(2);
     expect(Object.keys(body.readingStats).sort()).toEqual([
+      'commentsWritten',
       'level',
       'levelProgress',
+      'ratingsGiven',
       'totalSecondsRead',
       'uniqueInAppCompletedChapters',
     ]);
@@ -563,6 +565,8 @@ describe.skipIf(!url)('Free reading plan sync (isolated PostgreSQL)', () => {
       levelProgress: expect.closeTo(1 / 60, 6),
       totalSecondsRead: 83,
       uniqueInAppCompletedChapters: 1,
+      commentsWritten: 0,
+      ratingsGiven: 0,
     });
     for (const key of PRO_ONLY_STATS_KEYS) {
       expect(body.readingStats).not.toHaveProperty(key);
@@ -668,8 +672,10 @@ describe.skipIf(!url)('Free reading plan sync (isolated PostgreSQL)', () => {
     })).text();
     const profile = JSON.parse(profileText);
     expect(Object.keys(profile.readingStats).sort()).toEqual([
+      'commentsWritten',
       'level',
       'levelProgress',
+      'ratingsGiven',
       'totalSecondsRead',
       'uniqueInAppCompletedChapters',
     ]);
@@ -684,7 +690,14 @@ describe.skipIf(!url)('Free reading plan sync (isolated PostgreSQL)', () => {
     const flaggedPull: any = await (await request(
       '/sync/pull', { syncVersion: 2, user: { externalId }, readingStatsFreeStreaks: 1 }, token,
     )).json();
-    expect(Object.keys(flaggedPull.stats).sort()).toEqual([...FREE_STATS_KEYS].sort());
+    expect(Object.keys(flaggedPull.stats).sort()).toEqual([
+      'currentStreakDays',
+      'level',
+      'levelProgress',
+      'longestStreakDays',
+      'totalSecondsRead',
+      'uniqueInAppCompletedChapters',
+    ]);
   });
 
   it('answers malformed payloads with 400 and leaves storage untouched', async () => {
