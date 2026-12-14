@@ -591,7 +591,7 @@ describe('GET /users/me/profile?readingStatsVersion=2', () => {
     expect(Object.keys(body).sort()).toEqual(Object.keys({
       success: true, user: {}, stats: {}, level: 1, tier: 1, tierMeta: {}, isTierEntry: false,
       isMax: false, progress: 0, totalMinutes: 0, currentRequiredHours: 0, nextRequiredHours: 1,
-      minutesIntoLevel: 0, minutesToNext: 60,
+      minutesIntoLevel: 0, minutesToNext: 60, socialActivity: {},
     }).sort());
   });
 
@@ -617,7 +617,7 @@ describe('GET /users/me/profile?readingStatsVersion=2', () => {
     // entitlement clock that governs it, the version and the Free stats —
     // nothing else at the top level. `planExpiresAt` belongs here because it is
     // the same entitlement, not a legacy aggregate.
-    expect(Object.keys(body).sort()).toEqual(['plan', 'planExpiresAt', 'readingStats', 'readingStatsVersion', 'success', 'user']);
+    expect(Object.keys(body).sort()).toEqual(['plan', 'planExpiresAt', 'readingStats', 'readingStatsVersion', 'socialActivity', 'success', 'user']);
     // Free means null, so a client can only ever REVOKE a Pro with this value.
     expect(body.planExpiresAt).toBeNull();
     expect(body.success).toBe(true);

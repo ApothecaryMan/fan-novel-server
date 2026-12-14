@@ -604,14 +604,14 @@ describe.skipIf(!url)('Free reading plan sync (isolated PostgreSQL)', () => {
     const versionedText = await versioned.text();
     const versionedBody: any = JSON.parse(versionedText);
 
-    expect(Object.keys(versionedBody).sort()).toEqual(['plan', 'planExpiresAt', 'readingStats', 'readingStatsVersion', 'success', 'user']);
+    expect(Object.keys(versionedBody).sort()).toEqual(['plan', 'planExpiresAt', 'readingStats', 'readingStatsVersion', 'socialActivity', 'success', 'user']);
     // The identity projection is identical on both payloads.
     expect(versionedBody.user).toEqual(legacyBody.user);
     // `stats` and the levelInfo spread are Pro dimensions, so no legacy-only key
     // may appear anywhere in the versioned body — top level or nested.
     const legacyOnlyKeys = [
       ...Object.keys(legacyBody)
-        .filter((key) => key !== 'user' && key !== 'success' && !(FREE_STATS_KEYS as readonly string[]).includes(key)),
+        .filter((key) => key !== 'user' && key !== 'success' && key !== 'socialActivity' && !(FREE_STATS_KEYS as readonly string[]).includes(key)),
       ...Object.keys(legacyBody.stats),
     ];
     expect(legacyOnlyKeys).toEqual(expect.arrayContaining(

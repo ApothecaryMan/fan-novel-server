@@ -220,6 +220,89 @@ export async function loadActivityCounts(userId: string): Promise<ActivityCounts
   return { commentsWritten: serverComments + externalComments, ratingsGiven };
 }
 
+export interface SocialActivity {
+  likesReceived: [number, number, number];
+  comments: [number, number, number];
+  replies: [number, number, number];
+  likesGiven: [number, number, number];
+  wordsWritten: [number, number, number];
+}
+
+export function zeroSocialActivity(): SocialActivity {
+  return {
+    likesReceived: [0, 0, 0],
+    comments: [0, 0, 0],
+    replies: [0, 0, 0],
+    likesGiven: [0, 0, 0],
+    wordsWritten: [0, 0, 0],
+  };
+}
+
+function nonNegativeInt(value: unknown): number {
+  const n = Number(value ?? 0);
+  return Number.isSafeInteger(n) && n >= 0 ? n : 0;
+}
+
+function socialBucket(row: Record<string, unknown> | undefined, prefix: string): [number, number, number] {
+  const week = nonNegativeInt(row?.[`${prefix}_7d`]);
+  const month = Math.max(week, nonNegativeInt(row?.[`${prefix}_30d`]));
+  const year = Math.max(month, nonNegativeInt(row?.[`${prefix}_365d`]));
+  return [week, month, year];
+}
+
+export async function loadSocialActivity(userId: string): Promise<SocialActivity> {
+  try {
+    const result: any = await db.execute(sql`
+      WITH my_comments AS (
+        SELECT "parent_id", "created_at",
+          CASE WHEN "body" ~ '^\\s*$' THEN 0
+            ELSE (SELECT COUNT(*)::int FROM unnest(regexp_split_to_array("body", '\\s+')) AS tok(t) WHERE tok.t <> '') END AS words
+        FROM "comments"
+        WHERE "user_id" = ${userId}::uuid AND "status" = 'visible'
+          AND "created_at" >= now() - interval '365 days'
+      ), likes_given AS (
+        SELECT v."created_at" FROM "comment_votes" v
+        JOIN "comments" c ON c."id" = v."comment_id"
+        WHERE v."user_id" = ${userId}::uuid AND v."value" = 1 AND c."status" = 'visible'
+          AND v."created_at" >= now() - interval '365 days'
+      ), likes_received AS (
+        SELECT v."created_at" FROM "comment_votes" v
+        JOIN "comments" c ON c."id" = v."comment_id"
+        WHERE c."user_id" = ${userId}::uuid AND c."status" = 'visible' AND v."value" = 1
+          AND v."created_at" >= now() - interval '365 days'
+      )
+      SELECT
+        (SELECT COUNT(*) FILTER (WHERE "created_at" >= now() - interval '7 days') FROM likes_received) AS likes_received_7d,
+        (SELECT COUNT(*) FILTER (WHERE "created_at" >= now() - interval '30 days') FROM likes_received) AS likes_received_30d,
+        (SELECT COUNT(*) FROM likes_received) AS likes_received_365d,
+        (SELECT COUNT(*) FILTER (WHERE parent_id IS NULL AND "created_at" >= now() - interval '7 days') FROM my_comments) AS comments_7d,
+        (SELECT COUNT(*) FILTER (WHERE parent_id IS NULL AND "created_at" >= now() - interval '30 days') FROM my_comments) AS comments_30d,
+        (SELECT COUNT(*) FILTER (WHERE parent_id IS NULL) FROM my_comments) AS comments_365d,
+        (SELECT COUNT(*) FILTER (WHERE parent_id IS NOT NULL AND "created_at" >= now() - interval '7 days') FROM my_comments) AS replies_7d,
+        (SELECT COUNT(*) FILTER (WHERE parent_id IS NOT NULL AND "created_at" >= now() - interval '30 days') FROM my_comments) AS replies_30d,
+        (SELECT COUNT(*) FILTER (WHERE parent_id IS NOT NULL) FROM my_comments) AS replies_365d,
+        (SELECT COUNT(*) FILTER (WHERE "created_at" >= now() - interval '7 days') FROM likes_given) AS likes_given_7d,
+        (SELECT COUNT(*) FILTER (WHERE "created_at" >= now() - interval '30 days') FROM likes_given) AS likes_given_30d,
+        (SELECT COUNT(*) FROM likes_given) AS likes_given_365d,
+        (SELECT COALESCE(SUM(words) FILTER (WHERE "created_at" >= now() - interval '7 days'), 0) FROM my_comments) AS words_written_7d,
+        (SELECT COALESCE(SUM(words) FILTER (WHERE "created_at" >= now() - interval '30 days'), 0) FROM my_comments) AS words_written_30d,
+        (SELECT COALESCE(SUM(words), 0) FROM my_comments) AS words_written_365d
+    `);
+    const rows = Array.isArray(result) ? result : (result?.rows ?? []);
+    const row = rows[0] as Record<string, unknown> | undefined;
+    if (!row) return zeroSocialActivity();
+    return {
+      likesReceived: socialBucket(row, 'likes_received'),
+      comments: socialBucket(row, 'comments'),
+      replies: socialBucket(row, 'replies'),
+      likesGiven: socialBucket(row, 'likes_given'),
+      wordsWritten: socialBucket(row, 'words_written'),
+    };
+  } catch {
+    return zeroSocialActivity();
+  }
+}
+
 const commentActivityBodySchema = z.object({
   sourceId: z.string().trim().min(1).max(100),
   novelId: z.string().trim().min(1).max(100),
@@ -311,6 +394,7 @@ profileRouter.get('/me/profile', async (c, next) => {
             })),
             ...(await loadActivityCounts(row.id)),
           }),
+          socialActivity: await loadSocialActivity(row.id),
         });
       }
       const viewerTz = parseReadingTzQuery({
@@ -338,6 +422,7 @@ profileRouter.get('/me/profile', async (c, next) => {
         planExpiresAt,
         readingStatsVersion: version.version,
         readingStats: freeProjection({ ...freeStats, ...(await loadActivityCounts(row.id)) }),
+        socialActivity: await loadSocialActivity(row.id),
       });
     }
 
@@ -400,6 +485,7 @@ profileRouter.get('/me/profile', async (c, next) => {
         streakDays: legacyFree ? 0 : streakDays,
       },
       ...levelInfo,
+      socialActivity: await loadSocialActivity(row.id),
     };
     return c.json(legacyPayload);
   } catch (error) {
@@ -544,7 +630,7 @@ profileRouter.get('/:id/profile', async (c) => {
     // sessions, which is the same answer the DB branch gives for an empty
     // window (tier 0, no seal). A key that appears only on one branch teaches
     // the client two shapes for one card.
-    return c.json({ success: true, user: toPublicSafe(mem), stats: { commentsCount: 0, likesReceived: 0, totalChapters: 0, totalSeconds: 0, totalNovels: 0 }, level: 1, isPro: false, activityTier: 0 });
+    return c.json({ success: true, user: toPublicSafe(mem), stats: { commentsCount: 0, likesReceived: 0, totalChapters: 0, totalSeconds: 0, totalNovels: 0 }, level: 1, isPro: false, activityTier: 0, socialActivity: zeroSocialActivity() });
   }
   try {
     // UUID-first: comment author chips carry the users.id UUID (dominant tap path).
@@ -613,7 +699,7 @@ profileRouter.get('/:id/profile', async (c) => {
     // seal at most ~2 minutes stale under stale-while-revalidate, the same
     // freshness the level and the Pro flag already accepted.
     c.header('Cache-Control', 'public, max-age=60, stale-while-revalidate=60');
-    return c.json({ success: true, user: toPublicSafe(row), stats: { commentsCount, likesReceived, totalChapters, totalSeconds, totalNovels }, level, isPro, activityTier });
+    return c.json({ success: true, user: toPublicSafe(row), stats: { commentsCount, likesReceived, totalChapters, totalSeconds, totalNovels }, level, isPro, activityTier, socialActivity: await loadSocialActivity(row.id) });
   } catch (error) {
     // Read-only route: see the note on /me/profile — a failed read must not
     // trip the write-side breaker.

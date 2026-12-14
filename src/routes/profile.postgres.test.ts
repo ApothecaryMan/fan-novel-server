@@ -326,6 +326,113 @@ describe.skipIf(!url)('Profile aggregates (isolated PostgreSQL)', () => {
     });
   });
 
+  describe('socialActivity (real SQL)', () => {
+    const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000);
+    const EXPECTED = {
+      likesReceived: [1, 2, 3],
+      comments: [1, 2, 3],
+      replies: [1, 2, 3],
+      likesGiven: [1, 2, 3],
+      wordsWritten: [5, 9, 13],
+    };
+
+    async function seedActivity(userId: string, otherId: string, thirdId: string) {
+      const mk = (values: Record<string, unknown>[]) => values.map((v, i) => ({
+        novelId,
+        chapterNumber: 1,
+        body: 'x',
+        bodyHash: `sa-${userId.slice(0, 8)}-${(counter += 1)}-${i}`,
+        status: 'visible',
+        depth: 0,
+        ...v,
+      }));
+      const roots = await database.insert(comments).values(mk([
+        { userId, body: 'hello world foo', createdAt: daysAgo(1) },
+        { userId, body: 'مرحبا بالعالم هذا تعليق', createdAt: daysAgo(10) },
+        { userId, body: 'one', createdAt: daysAgo(100) },
+        { userId, body: 'old words here', createdAt: daysAgo(400) },
+        { userId, body: 'hidden words should not count at all', status: 'hidden', createdAt: daysAgo(1) },
+        { userId, body: 'pending words', status: 'pending', createdAt: daysAgo(1) },
+        { userId, body: 'deleted words', status: 'deleted', createdAt: daysAgo(1) },
+      ])).returning();
+      await database.insert(comments).values(mk([
+        { userId, body: 'reply words', parentId: roots[0].id, rootId: roots[0].id, depth: 1, createdAt: daysAgo(2) },
+        { userId, body: '   ', parentId: roots[0].id, rootId: roots[0].id, depth: 1, createdAt: daysAgo(20) },
+        { userId, body: '  spaced   out  words ', parentId: roots[1].id, rootId: roots[1].id, depth: 1, createdAt: daysAgo(200) },
+        { userId, body: 'hidden reply words', status: 'hidden', parentId: roots[0].id, rootId: roots[0].id, depth: 1, createdAt: daysAgo(1) },
+      ]));
+      const others = await database.insert(comments).values(mk([
+        { userId: otherId, body: 'other comment', createdAt: daysAgo(300) },
+        { userId: otherId, body: 'other second', createdAt: daysAgo(15) },
+        { userId: otherId, body: 'other third', createdAt: daysAgo(150) },
+        { userId: otherId, body: 'other hidden', status: 'hidden', createdAt: daysAgo(1) },
+        { userId: otherId, body: 'other downvoted', createdAt: daysAgo(1) },
+        { userId: otherId, body: 'other very old', createdAt: daysAgo(1) },
+      ])).returning();
+      await database.insert(schema.commentVotes).values([
+        { userId: otherId, commentId: roots[2].id, value: 1, createdAt: daysAgo(1) },
+        { userId: otherId, commentId: roots[0].id, value: 1, createdAt: daysAgo(10) },
+        { userId: thirdId, commentId: roots[1].id, value: 1, createdAt: daysAgo(100) },
+        { userId: thirdId, commentId: roots[2].id, value: -1, createdAt: daysAgo(1) },
+        { userId: otherId, commentId: roots[4].id, value: 1, createdAt: daysAgo(1) },
+        { userId: thirdId, commentId: roots[0].id, value: 1, createdAt: daysAgo(400) },
+        { userId, commentId: others[0].id, value: 1, createdAt: daysAgo(2) },
+        { userId, commentId: others[1].id, value: 1, createdAt: daysAgo(15) },
+        { userId, commentId: others[2].id, value: 1, createdAt: daysAgo(150) },
+        { userId, commentId: others[3].id, value: 1, createdAt: daysAgo(1) },
+        { userId, commentId: others[4].id, value: -1, createdAt: daysAgo(1) },
+        { userId, commentId: others[5].id, value: 1, createdAt: daysAgo(400) },
+      ]);
+    }
+
+    it('returns cumulative buckets on legacy, v2 Free, and public for the same user', async () => {
+      const { row, token } = await createUser('free');
+      const other = await createUser('free');
+      const third = await createUser('free');
+      await seedActivity(row.id, other.row.id, third.row.id);
+
+      const legacy = await me(token);
+      expect(legacy.status).toBe(200);
+      expect(legacy.body.socialActivity).toEqual(EXPECTED);
+
+      const versioned = await app.request('/users/me/profile?readingStatsVersion=2', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const versionedBody: any = await versioned.json();
+      expect(versioned.status).toBe(200);
+      expect(versionedBody.plan).toBe('free');
+      expect(versionedBody.socialActivity).toEqual(EXPECTED);
+
+      const pubBody = await pub(row.id);
+      expect(pubBody.status).toBe(200);
+      expect(pubBody.body.socialActivity).toEqual(EXPECTED);
+    });
+
+    it('returns the same buckets on the v2 Pro payload', async () => {
+      const { row, token } = await createUser('pro');
+      const other = await createUser('free');
+      const third = await createUser('free');
+      await seedActivity(row.id, other.row.id, third.row.id);
+      const res = await app.request('/users/me/profile?readingStatsVersion=2', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const body: any = await res.json();
+      expect(res.status).toBe(200);
+      expect(body.plan).toBe('pro');
+      expect(body.socialActivity).toEqual(EXPECTED);
+    });
+
+    it('returns all zeros for a user with no activity', async () => {
+      const { row, token } = await createUser('free');
+      const legacy = await me(token);
+      expect(legacy.body.socialActivity).toEqual({
+        likesReceived: [0, 0, 0], comments: [0, 0, 0], replies: [0, 0, 0], likesGiven: [0, 0, 0], wordsWritten: [0, 0, 0],
+      });
+      const pubBody = await pub(row.id);
+      expect(pubBody.body.socialActivity).toEqual(legacy.body.socialActivity);
+    });
+  });
+
   // Each of these pins one predicate in the hand-written subquery. The fake
   // cannot fail them; a renamed column or a dropped predicate breaks here.
   it('excludes soft-deleted library rows and counts live ones', async () => {    const { row, token } = await createUser('pro');

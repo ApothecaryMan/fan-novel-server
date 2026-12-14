@@ -10,6 +10,17 @@ export interface FakeCommentSeed {
   userId: string | null;
   status: string;
   likesCount?: number | null;
+  id?: number;
+  body?: string;
+  parentId?: number | null;
+  createdAt?: Date | string | number;
+}
+
+export interface FakeVoteSeed {
+  commentId: number;
+  userId: string;
+  value?: number;
+  createdAt?: Date | string | number;
 }
 
 export interface FakeSessionSeed {
@@ -45,7 +56,9 @@ export interface FakeRatingSeed {
 
 export function identityDb() {
   const rows: Row[] = [];
-  const commentRows: { userId: string | null; status: string; likesCount: number | null }[] = [];
+  const commentRows: { id: number; userId: string | null; status: string; likesCount: number | null; body: string; parentId: number | null; createdAt: Date }[] = [];
+  const voteRows: { commentId: number; userId: string; value: number; createdAt: Date }[] = [];
+  let commentSeq = 0;
   const sessionRows: { userId: string; seconds: number; readDay?: string; words?: number }[] = [];
   const libraryRows: { userId: string; deletedAt?: number | null }[] = [];
   const historyRows: { userId: string }[] = [];
@@ -100,6 +113,47 @@ export function identityDb() {
     return out;
   }
   function check() { if (failure) throw failure; }
+  function toDateValue(value: Date | string | number | undefined): Date {
+    if (value instanceof Date) return value;
+    if (typeof value === 'number') return new Date(value);
+    if (typeof value === 'string') return new Date(value);
+    return new Date();
+  }
+  function countWords(body: string): number {
+    const trimmed = body.trim();
+    return trimmed === '' ? 0 : trimmed.split(/\s+/u).length;
+  }
+  const executeMock = vi.fn(async (querySql: SQL) => {
+    check();
+    const parsed = dialect.sqlToQuery(querySql);
+    if (!/comment_votes/.test(parsed.sql)) return [];
+    const userId = parsed.params.find((p): p is string => typeof p === 'string');
+    const now = Date.now();
+    const thresholds = [7, 30, 365].map((d) => now - d * 86_400_000);
+    const commentById = new Map(commentRows.map((c) => [c.id, c]));
+    const mine = commentRows.filter((c) => c.userId === userId && c.status === 'visible' && c.createdAt.getTime() >= thresholds[2]);
+    const countIn = (list: { createdAt: Date }[]) => thresholds.map((t) => list.filter((r) => r.createdAt.getTime() >= t).length);
+    const wordsIn = (list: typeof mine) => thresholds.map((t) => list.filter((r) => r.createdAt.getTime() >= t).reduce((sum, r) => sum + countWords(r.body), 0));
+    const roots = mine.filter((c) => c.parentId == null);
+    const replies = mine.filter((c) => c.parentId != null);
+    const given = voteRows.filter((v) => v.userId === userId && v.value === 1 && commentById.get(v.commentId)?.status === 'visible' && v.createdAt.getTime() >= thresholds[2]);
+    const received = voteRows.filter((v) => {
+      const c = commentById.get(v.commentId);
+      return !!c && c.userId === userId && c.status === 'visible' && v.value === 1 && v.createdAt.getTime() >= thresholds[2];
+    });
+    const [lc7, lc30, lc365] = countIn(roots);
+    const [lr7, lr30, lr365] = countIn(replies);
+    const [lg7, lg30, lg365] = countIn(given);
+    const [lrc7, lrc30, lrc365] = countIn(received);
+    const [w7, w30, w365] = wordsIn(mine);
+    return [{
+      likes_received_7d: lrc7, likes_received_30d: lrc30, likes_received_365d: lrc365,
+      comments_7d: lc7, comments_30d: lc30, comments_365d: lc365,
+      replies_7d: lr7, replies_30d: lr30, replies_365d: lr365,
+      likes_given_7d: lg7, likes_given_30d: lg30, likes_given_365d: lg365,
+      words_written_7d: w7, words_written_30d: w30, words_written_365d: w365,
+    }];
+  });
   function query(table: unknown, condition?: SQL, fields?: unknown): any {
     const execute = async () => {
       check();
@@ -309,10 +363,28 @@ export function identityDb() {
     return { returning: execute, then: (resolve: (value: Row[]) => unknown, reject?: (reason: unknown) => unknown) => execute().then(resolve, reject) };
   } }) }));
   const selectMock = vi.fn((fields?: unknown) => ({ from: (table: unknown) => query(table, undefined, fields) }));
-  const database = { select: selectMock, selectDistinct: vi.fn((fields?: unknown) => ({ from: (table: unknown) => query(table, undefined, fields) })), insert, update };
+  const database = { select: selectMock, selectDistinct: vi.fn((fields?: unknown) => ({ from: (table: unknown) => query(table, undefined, fields) })), insert, update, execute: executeMock };
   function seedComments(list: FakeCommentSeed[]) {
+    const seeded: typeof commentRows = [];
     for (const item of list) {
-      commentRows.push({ userId: item.userId, status: item.status, likesCount: item.likesCount ?? 0 });
+      const row = {
+        id: item.id ?? ++commentSeq,
+        userId: item.userId,
+        status: item.status,
+        likesCount: item.likesCount ?? 0,
+        body: item.body ?? '',
+        parentId: item.parentId ?? null,
+        createdAt: toDateValue(item.createdAt),
+      };
+      if (row.id > commentSeq) commentSeq = row.id;
+      commentRows.push(row);
+      seeded.push(row);
+    }
+    return seeded;
+  }
+  function seedVotes(list: FakeVoteSeed[]) {
+    for (const item of list) {
+      voteRows.push({ commentId: item.commentId, userId: item.userId, value: item.value ?? 1, createdAt: toDateValue(item.createdAt) });
     }
   }
   function seedSessions(list: FakeSessionSeed[]) {
@@ -353,17 +425,18 @@ export function identityDb() {
     }
   }
   return {
-    rows, commentRows, sessionRows, libraryRows, historyRows, externalCommentRows, ratingRows,
-    seedComments, seedSessions, seedLibrary, seedHistory, seedExternalComments, seedRatings, db: database,
+    rows, commentRows, voteRows, sessionRows, libraryRows, historyRows, externalCommentRows, ratingRows,
+    seedComments, seedVotes, seedSessions, seedLibrary, seedHistory, seedExternalComments, seedRatings, db: database,
     isDbAvailable: () => !unavailable, noteDbFailure: vi.fn(),
     unavailable: (value: boolean) => { unavailable = value; },
     fail: (value: unknown) => { failure = value; },
     failNextInsert: (value: unknown) => { nextInsertError = value; },
     reset: () => {
-      rows.length = 0; commentRows.length = 0; sessionRows.length = 0;
+      rows.length = 0; commentRows.length = 0; voteRows.length = 0; sessionRows.length = 0;
       libraryRows.length = 0; historyRows.length = 0; externalCommentRows.length = 0; ratingRows.length = 0;
+      commentSeq = 0;
       unavailable = false; failure = null; nextInsertError = null;
-      insert.mockClear(); update.mockClear(); database.select.mockClear();
+      insert.mockClear(); update.mockClear(); database.select.mockClear(); executeMock.mockClear();
     },
   };
 }
