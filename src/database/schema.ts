@@ -339,6 +339,25 @@ export const commentAttachments = pgTable('comment_attachments', {
   userCreatedIdx: index('comment_attachments_user_created_idx').on(t.userId, t.createdAt),
 }));
 
+// 13aa. Comment edit/action audit history (public via GET /comments/:id/history).
+// commentId deliberately has NO foreign key: this trail must survive even when
+// the comment row itself is hard-deleted, and the DELETE purge scrubs the row
+// while keeping these rows. Deleted media is recorded by kind + count only —
+// never by URL or R2 key, so the trail cannot resurrect a purged object.
+export const commentHistory = pgTable('comment_history', {
+  id: bigserial('id').primaryKey(),
+  commentId: bigint('comment_id', { mode: 'number' }).notNull(),
+  actorUserId: uuid('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+  action: varchar('action', { length: 32 }).notNull(),
+  previousBody: text('previous_body'),
+  newBody: text('new_body'),
+  mediaKind: varchar('media_kind', { length: 16 }),
+  mediaCount: integer('media_count').default(0).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  commentCreatedIdx: index('comment_history_comment_created_idx').on(t.commentId, t.createdAt, t.id),
+}));
+
 // 13b. Achievement unlock deltas (client-evaluated, cosmetic v1).
 // One row per (user, achievement). Push merges MIN(first_seen_at) and
 // MAX(level); the server never evaluates thresholds. Higher catalog_version

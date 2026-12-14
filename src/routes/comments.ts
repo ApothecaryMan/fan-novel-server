@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { and, asc, desc, eq, gt, inArray, lt, or, sql } from 'drizzle-orm';
 import { db, isDbAvailable, noteDbFailure } from '../database/db.js';
-import { chapters, comments, commentAttachments, commentModLog, commentVotes, novels, users } from '../database/schema.js';
+import { chapters, comments, commentAttachments, commentHistory, commentModLog, commentVotes, novels, users } from '../database/schema.js';
 import { NOVELS_STORE } from './novels.js';
 import { requireAuth, optionalAuth } from '../middleware/auth.js';
 import { getCaller } from '../middleware/ownership.js';
@@ -114,11 +114,6 @@ export function resolveEffectiveChapter(explicit: number | undefined, parentChap
 
 // ---------- validation ----------
 
-const CommentBody = z
-  .string()
-  .transform((s) => normalizeBody(s))
-  .pipe(z.string().min(1, { message: 'نص التعليق مطلوب' }).max(2000, { message: 'التعليق طويل جداً' }));
-
 const createCommentSchema = z
   .object({
     body: z.string().transform((s) => normalizeBody(s)).pipe(z.string().max(2000, { message: 'التعليق طويل جداً' })).optional().default(''),
@@ -138,7 +133,14 @@ const presignSchema = z.object({
   durationMs: z.number().int().positive().nullable().optional(),
 }).strict();
 
-const editCommentSchema = z.object({ body: CommentBody }).strict();
+const uniqueUuidIds = z.array(z.string().uuid()).max(10)
+  .refine((ids) => new Set(ids).size === ids.length, { message: 'معرفات مرفقات مكررة' });
+
+const editCommentSchema = z.object({
+  body: z.string().transform((s) => normalizeBody(s)).pipe(z.string().max(2000, { message: 'التعليق طويل جداً' })).optional(),
+  removeAttachmentIds: uniqueUuidIds.optional().default([]),
+  addAttachmentIds: uniqueUuidIds.optional().default([]),
+}).strict();
 const voteSchema = z.object({ value: z.union([z.literal(1), z.literal(-1), z.literal(0)]) }).strict();
 const modActionSchema = z.object({ reason: z.string().trim().max(500).optional() }).strict();
 
@@ -208,6 +210,7 @@ export function toApi(row: CommentRow, author: ApiAuthor, myVote: 1 | -1 | 0, at
     repliesCount: row.repliesCount ?? 0,
     myVote,
     isEdited: row.editedAt != null || (row.editCount ?? 0) > 0,
+    editCount: row.editCount ?? 0,
     status: row.status === 'deleted' ? 'deleted' : row.status === 'pending' ? 'pending' : 'visible',
     createdAt: (row.createdAt as Date)?.toISOString?.() ?? new Date().toISOString(),
     updatedAt: (row.updatedAt as Date)?.toISOString?.() ?? new Date().toISOString(),
@@ -330,6 +333,115 @@ interface MemAttachment {
 
 const MEM_ATTACHMENTS = new Map<string, MemAttachment>();
 
+interface MemHistory {
+  id: number; commentId: number; actorUserId: string | null; action: string;
+  previousBody: string | null; newBody: string | null;
+  mediaKind: string | null; mediaCount: number; createdAt: string;
+}
+
+const MEM_HISTORY: MemHistory[] = [];
+let MEM_HISTORY_SEQ = 1;
+
+interface HistoryEvent {
+  action: string;
+  previousBody?: string | null;
+  newBody?: string | null;
+  mediaKind?: string | null;
+  mediaCount?: number;
+}
+
+function historyActorId(writer: { userId: string }): string | null {
+  return writer.userId === 'local-dev' ? null : writer.userId;
+}
+
+function memRecordHistory(commentId: number, actorUserId: string | null, events: HistoryEvent[]): void {
+  for (const e of events) {
+    MEM_HISTORY.push({
+      id: MEM_HISTORY_SEQ++, commentId, actorUserId, action: e.action,
+      previousBody: e.previousBody ?? null, newBody: e.newBody ?? null,
+      mediaKind: e.mediaKind ?? null, mediaCount: e.mediaCount ?? 0,
+      createdAt: new Date().toISOString(),
+    });
+  }
+}
+
+function toApiHistoryRow(r: {
+  id: number | bigint; action: string; previousBody: string | null; newBody: string | null;
+  mediaKind: string | null; mediaCount: number; createdAt: unknown;
+}) {
+  const d = r.createdAt instanceof Date ? r.createdAt : new Date(String(r.createdAt));
+  return {
+    id: Number(r.id), action: r.action,
+    previousBody: r.previousBody ?? null, newBody: r.newBody ?? null,
+    mediaKind: r.mediaKind ?? null, mediaCount: r.mediaCount ?? 0,
+    createdAt: isNaN(d.getTime()) ? new Date().toISOString() : d.toISOString(),
+  };
+}
+
+function buildEditHistoryEvents(
+  previousBody: string, newBody: string,
+  removedKinds: string[], addedKinds: string[],
+): HistoryEvent[] {
+  const events: HistoryEvent[] = [];
+  if (newBody !== previousBody) {
+    events.push({ action: 'text_edited', previousBody, newBody });
+  }
+  const removedImages = removedKinds.filter((k) => k === 'image').length;
+  const removedAudio = removedKinds.filter((k) => k === 'audio').length;
+  const addedImages = addedKinds.filter((k) => k === 'image').length;
+  const addedAudio = addedKinds.filter((k) => k === 'audio').length;
+  if (removedImages > 0) events.push({ action: 'image_removed', mediaKind: 'image', mediaCount: removedImages });
+  if (removedAudio > 0) events.push({ action: 'audio_removed', mediaKind: 'audio', mediaCount: removedAudio });
+  if (addedImages > 0) events.push({ action: 'image_added', mediaKind: 'image', mediaCount: addedImages });
+  if (addedAudio > 0) events.push({ action: 'audio_added', mediaKind: 'audio', mediaCount: addedAudio });
+  return events;
+}
+
+async function recordHistoryDb(commentId: number, actorUserId: string | null, events: HistoryEvent[]): Promise<void> {
+  for (const e of events) {
+    await db.insert(commentHistory).values({
+      commentId, actorUserId, action: e.action,
+      previousBody: e.previousBody ?? null, newBody: e.newBody ?? null,
+      mediaKind: e.mediaKind ?? null, mediaCount: e.mediaCount ?? 0,
+    });
+  }
+}
+
+async function purgeCommentDb(id: number, actorUserId: string | null, row: Pick<CommentRow, 'parentId' | 'rootId'>): Promise<void> {
+  await recordHistoryDb(id, actorUserId, [{ action: 'comment_deleted' }]);
+  await db.delete(commentVotes).where(eq(commentVotes.commentId, id));
+  await cleanupAttachmentsForComment(id);
+  const now = new Date();
+  await db.update(comments).set({
+    body: '', bodyHash: '', likesCount: 0, status: 'deleted', deletedAt: now, updatedAt: now,
+  }).where(eq(comments.id, id));
+  const pids = [row.parentId, row.rootId].filter((x): x is number => x != null);
+  for (const pid of [...new Set(pids)]) {
+    await db.update(comments).set({
+      repliesCount: sql`GREATEST(0, ${comments.repliesCount} - 1)`,
+      updatedAt: new Date(),
+    }).where(eq(comments.id, pid));
+  }
+}
+
+async function purgeCommentMem(m: MemComment, actorUserId: string | null): Promise<void> {
+  memRecordHistory(m.id, actorUserId, [{ action: 'comment_deleted' }]);
+  for (const key of [...MEM_VOTES.keys()]) {
+    if (key.startsWith(`${m.id}:`)) MEM_VOTES.delete(key);
+  }
+  await cleanupAttachmentsForComment(m.id);
+  const now = new Date().toISOString();
+  m.body = ''; m.bodyHash = ''; m.likesCount = 0;
+  m.status = 'deleted'; m.deletedAt = now; m.updatedAt = now;
+  const bump = (pid: number | null) => {
+    if (pid == null) return;
+    const p = MEM.get(pid);
+    if (p) p.repliesCount = Math.max(0, p.repliesCount - 1);
+  };
+  bump(m.parentId);
+  if (m.rootId !== m.parentId) bump(m.rootId);
+}
+
 function memAttachmentsFor(commentId: number | null): ApiAttachment[] {
   if (commentId == null) return [];
   return [...MEM_ATTACHMENTS.values()]
@@ -401,6 +513,7 @@ function memToApi(m: MemComment, myVote: 1 | -1 | 0) {
     attachments: m.status === 'deleted' ? [] : memAttachmentsFor(m.id),
     likes: m.likesCount, repliesCount: m.repliesCount, myVote,
     isEdited: m.editedAt != null || m.editCount > 0,
+    editCount: m.editCount,
     status: m.status === 'deleted' ? 'deleted' : m.status === 'pending' ? 'pending' : 'visible',
     createdAt: m.createdAt, updatedAt: m.updatedAt,
   };
@@ -1278,23 +1391,68 @@ commentsRouter.post('/uploads/:attachmentId/content', prodGuard(requireAuth, rat
 
 // ---------- item routes (/api/v1/comments/:id) ----------
 
-// PATCH /api/v1/comments/:id
+// PATCH /api/v1/comments/:id { body?, removeAttachmentIds?, addAttachmentIds? }
 commentsRouter.patch('/:id', prodGuard(requireAuth, rateLimit(30)), async (c) => {
   const id = parseCommentId(c.req.param('id'));
   if (id == null) return c.json({ success: false, code: 'invalid_id', error: 'معرف غير صالح' }, 400);
   const parsed = editCommentSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) return c.json({ success: false, code: 'invalid_payload', error: 'حقول غير صالحة', issues: parsed.error.issues }, 400);
+  const { body, removeAttachmentIds, addAttachmentIds } = parsed.data;
+  if (body === undefined && removeAttachmentIds.length === 0 && addAttachmentIds.length === 0) {
+    return c.json({ success: false, code: 'invalid_payload', error: 'حقول غير صالحة' }, 400);
+  }
+  if (removeAttachmentIds.some((aid) => addAttachmentIds.includes(aid))) {
+    return c.json({ success: false, code: 'attachment_conflict', error: 'لا يمكن إضافة مرفق وحذفه في نفس التعديل' }, 400);
+  }
   const writer = await resolveWriter(c);
   if ('error' in writer) return writer.error;
+  const actorUserId = historyActorId(writer);
 
   if (!isDbAvailable()) {
     const m = MEM.get(id);
     if (!m) return c.json({ success: false, code: 'comment_not_found', error: 'التعليق غير موجود' }, 404);
     if (writer.userId !== 'local-dev' && m.userId !== writer.userId) return c.json({ success: false, code: 'forbidden', error: 'غير مسموح' }, 403);
+    if (m.status === 'deleted') return c.json({ success: false, code: 'deleted', error: 'التعليق محذوف' }, 409);
     if (Date.now() - new Date(m.createdAt).getTime() > EDIT_WINDOW_MS) return c.json({ success: false, code: 'edit_window', error: 'انتهت مهلة التعديل' }, 403);
     if (m.editCount >= MAX_EDITS) return c.json({ success: false, code: 'edit_limit', error: 'تم بلوغ حد التعديلات' }, 403);
-    m.body = parsed.data.body; m.bodyHash = bodyHashHex(parsed.data.body.toLowerCase());
+
+    const current = [...MEM_ATTACHMENTS.values()].filter((a) => a.commentId === id);
+    const removed: MemAttachment[] = [];
+    for (const aid of removeAttachmentIds) {
+      const att = current.find((a) => a.id === aid);
+      if (!att) return c.json({ success: false, code: 'attachment_not_found', error: 'المرفق غير موجود' }, 400);
+      removed.push(att);
+    }
+    const added: MemAttachment[] = [];
+    for (const aid of addAttachmentIds) {
+      const att = MEM_ATTACHMENTS.get(aid);
+      if (!att) return c.json({ success: false, code: 'attachment_not_found', error: 'المرفق غير موجود' }, 400);
+      if (att.userId !== writer.userId) return c.json({ success: false, code: 'attachment_forbidden', error: 'غير مسموح' }, 403);
+      if (att.commentId != null) return c.json({ success: false, code: 'attachment_already_linked', error: 'المرفق مرتبط بتعليق بالفعل' }, 409);
+      added.push(att);
+    }
+    const resulting = [...current.filter((a) => !removed.includes(a)), ...added];
+    const combo = validateAttachmentCombo(resulting.map((a) => a.kind));
+    if (!combo.ok) return c.json({ success: false, code: combo.code, error: combo.error }, combo.status as any);
+
+    const resultingBody = body !== undefined ? body : m.body;
+    const events = buildEditHistoryEvents(m.body, resultingBody, removed.map((a) => a.kind), added.map((a) => a.kind));
+
+    if (resultingBody.trim() === '' && resulting.length === 0) {
+      memRecordHistory(id, actorUserId, events);
+      m.editCount += 1; m.editedAt = new Date().toISOString();
+      await purgeCommentMem(m, actorUserId);
+      return c.json({ success: true, deleted: true, commentId: `app_${id}` });
+    }
+
+    for (const att of removed) {
+      await deleteObjectKey(att.r2Key).catch((err) => console.error('[comments] attachment object delete failed', err));
+      MEM_ATTACHMENTS.delete(att.id);
+    }
+    for (const att of added) att.commentId = id;
+    m.body = resultingBody; m.bodyHash = bodyHashHex(resultingBody.toLowerCase());
     m.editCount += 1; m.editedAt = new Date().toISOString(); m.updatedAt = m.editedAt;
+    memRecordHistory(id, actorUserId, events);
     return c.json({ success: true, message: 'تم تعديل التعليق', data: memToApi(m, 0) });
   }
   try {
@@ -1307,10 +1465,78 @@ commentsRouter.patch('/:id', prodGuard(requireAuth, rateLimit(30)), async (c) =>
       return c.json({ success: false, code: 'edit_window', error: 'انتهت مهلة التعديل' }, 403);
     }
     if ((row.editCount ?? 0) >= MAX_EDITS) return c.json({ success: false, code: 'edit_limit', error: 'تم بلوغ حد التعديلات' }, 403);
+
+    type RawAttachment = { id: string; kind: string; r2Key: string; source: 'db' | 'mem' };
+    const dbCurrent = await db.select().from(commentAttachments).where(eq(commentAttachments.commentId, id));
+    const currentById = new Map<string, RawAttachment>();
+    for (const r of dbCurrent) currentById.set(r.id, { id: r.id, kind: r.kind, r2Key: r.r2Key, source: 'db' });
+    for (const a of MEM_ATTACHMENTS.values()) {
+      if (a.commentId === id && !currentById.has(a.id)) currentById.set(a.id, { id: a.id, kind: a.kind, r2Key: a.r2Key, source: 'mem' });
+    }
+
+    const removed: RawAttachment[] = [];
+    for (const aid of removeAttachmentIds) {
+      const att = currentById.get(aid);
+      if (!att) return c.json({ success: false, code: 'attachment_not_found', error: 'المرفق غير موجود' }, 400);
+      removed.push(att);
+    }
+
+    const added: RawAttachment[] = [];
+    for (const aid of addAttachmentIds) {
+      let found: (FoundAttachment & { source: 'db' | 'mem' }) | null = null;
+      const preferMem = writer.userId === 'local-dev';
+      const first = await findAttachment(aid, preferMem).catch(() => null);
+      if (first) found = { ...first, source: preferMem ? 'mem' : 'db' };
+      else {
+        const second = await findAttachment(aid, !preferMem).catch(() => null);
+        if (second) found = { ...second, source: preferMem ? 'db' : 'mem' };
+      }
+      if (!found) return c.json({ success: false, code: 'attachment_not_found', error: 'المرفق غير موجود' }, 400);
+      if (found.userId !== writer.userId) return c.json({ success: false, code: 'attachment_forbidden', error: 'غير مسموح' }, 403);
+      if (found.commentId != null) return c.json({ success: false, code: 'attachment_already_linked', error: 'المرفق مرتبط بتعليق بالفعل' }, 409);
+      added.push({ id: found.id, kind: found.kind, r2Key: found.r2Key, source: found.source });
+    }
+
+    const resulting = [...[...currentById.values()].filter((a) => !removed.some((r) => r.id === a.id)), ...added];
+    const combo = validateAttachmentCombo(resulting.map((a) => a.kind));
+    if (!combo.ok) return c.json({ success: false, code: combo.code, error: combo.error }, combo.status as any);
+
+    const resultingBody = body !== undefined ? body : row.body;
+    const events = buildEditHistoryEvents(row.body, resultingBody, removed.map((a) => a.kind), added.map((a) => a.kind));
+
+    if (resultingBody.trim() === '' && resulting.length === 0) {
+      await recordHistoryDb(id, actorUserId, events);
+      await db.update(comments).set({
+        editCount: sql`${comments.editCount} + 1`, editedAt: new Date(), updatedAt: new Date(),
+      }).where(eq(comments.id, id));
+      await purgeCommentDb(id, actorUserId, row);
+      return c.json({ success: true, deleted: true, commentId: `app_${id}` });
+    }
+
+    for (const att of removed) {
+      await deleteObjectKey(att.r2Key).catch((err) => console.error('[comments] attachment object delete failed', err));
+      if (att.source === 'mem') MEM_ATTACHMENTS.delete(att.id);
+      else await db.delete(commentAttachments).where(eq(commentAttachments.id, att.id));
+    }
+    const dbAddedIds = added.filter((a) => a.source === 'db').map((a) => a.id);
+    if (dbAddedIds.length) {
+      const linked = await db.update(commentAttachments).set({ commentId: id })
+        .where(and(inArray(commentAttachments.id, dbAddedIds), eq(commentAttachments.userId, writer.userId), sql`${commentAttachments.commentId} IS NULL`))
+        .returning();
+      if (linked.length !== dbAddedIds.length) {
+        return c.json({ success: false, code: 'attachment_already_linked', error: 'المرفق مرتبط بتعليق بالفعل' }, 409);
+      }
+    }
+    for (const att of added) {
+      const mem = MEM_ATTACHMENTS.get(att.id);
+      if (mem && att.source === 'mem') mem.commentId = id;
+    }
+
     await db.update(comments).set({
-      body: parsed.data.body, bodyHash: bodyHashHex(parsed.data.body.toLowerCase()),
+      body: resultingBody, bodyHash: bodyHashHex(resultingBody.toLowerCase()),
       editCount: sql`${comments.editCount} + 1`, editedAt: new Date(), updatedAt: new Date(),
     }).where(eq(comments.id, id));
+    await recordHistoryDb(id, actorUserId, events);
     const updated = (await db.select().from(comments).where(eq(comments.id, id)).limit(1))[0];
     const lookup = new Map<string, { name: string; avatarUrl?: string }>();
     if (updated.userId) lookup.set(updated.userId, { name: writer.userName, avatarUrl: writer.avatarUrl });
@@ -1323,7 +1549,33 @@ commentsRouter.patch('/:id', prodGuard(requireAuth, rateLimit(30)), async (c) =>
   }
 });
 
-// DELETE /api/v1/comments/:id (soft)
+// GET /api/v1/comments/:id/history (public edit/action audit trail)
+commentsRouter.get('/:id/history', optionalAuth, async (c) => {
+  const id = parseCommentId(c.req.param('id'));
+  if (id == null) return c.json({ success: false, code: 'invalid_id', error: 'معرف غير صالح' }, 400);
+  if (!isDbAvailable()) {
+    if (!MEM.has(id)) return c.json({ success: false, code: 'comment_not_found', error: 'التعليق غير موجود' }, 404);
+    const history = MEM_HISTORY
+      .filter((h) => h.commentId === id)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id - a.id)
+      .map((h) => toApiHistoryRow(h));
+    return c.json({ success: true, history });
+  }
+  try {
+    const rows = await db.select().from(comments).where(eq(comments.id, id)).limit(1);
+    if (!rows[0]) return c.json({ success: false, code: 'comment_not_found', error: 'التعليق غير موجود' }, 404);
+    const hrows = await db.select().from(commentHistory)
+      .where(eq(commentHistory.commentId, id))
+      .orderBy(desc(commentHistory.createdAt), desc(commentHistory.id));
+    return c.json({ success: true, history: hrows.map((r) => toApiHistoryRow(r)) });
+  } catch (err) {
+    console.error('[comments] db history failed', err);
+    noteDbFailure();
+    return c.json({ success: false, error: 'تعذر تحميل السجل' }, 500);
+  }
+});
+
+// DELETE /api/v1/comments/:id (permanent purge, keeping only comment_history)
 commentsRouter.delete('/:id', prodGuard(requireAuth, rateLimit(30)), async (c) => {
   const id = parseCommentId(c.req.param('id'));
   if (id == null) return c.json({ success: false, code: 'invalid_id', error: 'معرف غير صالح' }, 400);
@@ -1336,16 +1588,8 @@ commentsRouter.delete('/:id', prodGuard(requireAuth, rateLimit(30)), async (c) =
     const own = writer.userId === 'local-dev' || m.userId === writer.userId;
     if (!own && !writer.isAdmin) return c.json({ success: false, code: 'forbidden', error: 'غير مسموح' }, 403);
     if (m.status === 'deleted') return c.json({ success: true, message: 'تم حذف التعليق' });
-    m.status = 'deleted'; m.deletedAt = new Date().toISOString();
-    const bump = (pid: number | null) => {
-      if (pid == null) return;
-      const p = MEM.get(pid);
-      if (p) p.repliesCount = Math.max(0, p.repliesCount - 1);
-    };
-    bump(m.parentId);
-    if (m.rootId !== m.parentId) bump(m.rootId);
-    await cleanupAttachmentsForComment(id);
-    return c.json({ success: true, message: 'تم حذف التعليق' });
+    await purgeCommentMem(m, historyActorId(writer));
+    return c.json({ success: true, message: 'تم حذف التعليق', deleted: true, commentId: `app_${id}` });
   }
   try {
     const rows = await db.select().from(comments).where(eq(comments.id, id)).limit(1);
@@ -1361,19 +1605,11 @@ commentsRouter.delete('/:id', prodGuard(requireAuth, rateLimit(30)), async (c) =
     }
     if (!allowed) return c.json({ success: false, code: 'forbidden', error: 'غير مسموح' }, 403);
     if (row.status === 'deleted') return c.json({ success: true, message: 'تم حذف التعليق' });
-    await db.update(comments).set({ status: 'deleted', deletedAt: new Date(), updatedAt: new Date() }).where(eq(comments.id, id));
-    const pids = [row.parentId, row.rootId].filter((x): x is number => x != null);
-    for (const pid of [...new Set(pids)]) {
-      await db.update(comments).set({
-        repliesCount: sql`GREATEST(0, ${comments.repliesCount} - 1)`,
-        updatedAt: new Date(),
-      }).where(eq(comments.id, pid));
-    }
     if (writer.userId !== 'local-dev') {
       await db.insert(commentModLog).values({ commentId: id, action: 'delete', actorId: writer.userId });
     }
-    await cleanupAttachmentsForComment(id);
-    return c.json({ success: true, message: 'تم حذف التعليق' });
+    await purgeCommentDb(id, historyActorId(writer), row);
+    return c.json({ success: true, message: 'تم حذف التعليق', deleted: true, commentId: `app_${id}` });
   } catch (err) {
     console.error('[comments] db delete failed', err);
     noteDbFailure();
