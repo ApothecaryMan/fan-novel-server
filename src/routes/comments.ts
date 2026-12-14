@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { and, asc, desc, eq, gt, inArray, lt, or, sql } from 'drizzle-orm';
 import { db, isDbAvailable, noteDbFailure } from '../database/db.js';
-import { chapters, comments, commentModLog, commentVotes, novels, users } from '../database/schema.js';
+import { chapters, comments, commentAttachments, commentModLog, commentVotes, novels, users } from '../database/schema.js';
 import { NOVELS_STORE } from './novels.js';
 import { requireAuth, optionalAuth } from '../middleware/auth.js';
 import { getCaller } from '../middleware/ownership.js';
@@ -10,6 +10,13 @@ import { rateLimit } from '../middleware/rateLimit.js';
 import { getEnv } from '../config/env.js';
 import { parseProfileDecorations, stripGatedCustoms, isEmptyDecorations, type ProfileDecorations } from '../domain/profileDecorations.js';
 import { effectiveReadingPlan } from '../features/readingSync/freeStore.js';
+import {
+  buildCommentAttachmentKey, dailyAttachmentQuota, maxBytesFor, toApiAttachment, utcDayStart,
+  validateAttachmentCombo, validatePresignInput, type ApiAttachment,
+} from '../domain/commentAttachments.js';
+import { deleteObjectKey, presignPutObjectUrl, publicUrlForKey, putObjectKey } from '../storage/objectStore.js';
+
+export type { ApiAttachment } from '../domain/commentAttachments.js';
 
 // Native comments for app-native novels only (sourceId 'internal:published').
 // Site sources (site:*) keep the extension path; see docs/COMMENTS_NATIVE_PLAN.md.
@@ -114,11 +121,22 @@ const CommentBody = z
 
 const createCommentSchema = z
   .object({
-    body: CommentBody,
+    body: z.string().transform((s) => normalizeBody(s)).pipe(z.string().max(2000, { message: 'التعليق طويل جداً' })).optional().default(''),
     chapterNumber: z.number().int().min(1).optional(),
     parentId: z.number().int().min(1).nullable().optional(),
+    attachmentIds: z.array(z.string().uuid()).max(4).refine((ids) => new Set(ids).size === ids.length, { message: 'معرفات مرفقات مكررة' }).optional().default([]),
   })
-  .strict();
+  .strict()
+  .refine((v) => v.body.length > 0 || v.attachmentIds.length > 0, { message: 'نص التعليق مطلوب', path: ['body'] });
+
+const presignSchema = z.object({
+  kind: z.enum(['image', 'audio']),
+  mimeType: z.string().min(1).max(64),
+  sizeBytes: z.number().int().positive(),
+  width: z.number().int().positive().nullable().optional(),
+  height: z.number().int().positive().nullable().optional(),
+  durationMs: z.number().int().positive().nullable().optional(),
+}).strict();
 
 const editCommentSchema = z.object({ body: CommentBody }).strict();
 const voteSchema = z.object({ value: z.union([z.literal(1), z.literal(-1), z.literal(0)]) }).strict();
@@ -176,7 +194,7 @@ export type AuthorCard = {
   decorations?: ProfileDecorations;
 };
 
-export function toApi(row: CommentRow, author: ApiAuthor, myVote: 1 | -1 | 0) {
+export function toApi(row: CommentRow, author: ApiAuthor, myVote: 1 | -1 | 0, attachments: ApiAttachment[] = []) {
   return {
     id: `app_${row.id}`,
     novelId: row.novelId,
@@ -185,6 +203,7 @@ export function toApi(row: CommentRow, author: ApiAuthor, myVote: 1 | -1 | 0) {
     chapterNumber: row.chapterNumber,
     author,
     body: row.status === 'deleted' ? '[محذوف]' : row.body,
+    attachments: row.status === 'deleted' ? [] : attachments,
     likes: row.likesCount ?? 0,
     repliesCount: row.repliesCount ?? 0,
     myVote,
@@ -302,6 +321,63 @@ const MEM = new Map<number, MemComment>();
 const MEM_VOTES = new Map<string, number>(); // `${commentId}:${userId}` -> value
 let MEM_SEQ = 1;
 
+interface MemAttachment {
+  id: string; userId: string; commentId: number | null;
+  kind: string; mimeType: string; r2Key: string; publicUrl: string;
+  sizeBytes: number; width: number | null; height: number | null; durationMs: number | null;
+  createdAt: string;
+}
+
+const MEM_ATTACHMENTS = new Map<string, MemAttachment>();
+
+function memAttachmentsFor(commentId: number | null): ApiAttachment[] {
+  if (commentId == null) return [];
+  return [...MEM_ATTACHMENTS.values()]
+    .filter((a) => a.commentId === commentId)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+    .map((a) => toApiAttachment(a));
+}
+
+async function fetchAttachmentsFor(commentIds: number[]): Promise<Map<number, ApiAttachment[]>> {
+  const out = new Map<number, ApiAttachment[]>();
+  for (const id of commentIds) out.set(id, memAttachmentsFor(id));
+  const unique = [...new Set(commentIds)];
+  if (!unique.length || !isDbAvailable()) return out;
+  try {
+    const rows = await db.select().from(commentAttachments)
+      .where(inArray(commentAttachments.commentId, unique))
+      .orderBy(asc(commentAttachments.createdAt), asc(commentAttachments.id));
+    for (const r of rows) {
+      const list = out.get(r.commentId as number) ?? [];
+      if (!list.some((a) => a.id === r.id)) list.push(toApiAttachment(r));
+      out.set(r.commentId as number, list);
+    }
+  } catch (err) {
+    console.error('[comments] attachments lookup failed', err);
+    noteDbFailure();
+  }
+  return out;
+}
+
+async function cleanupAttachmentsForComment(commentId: number): Promise<void> {
+  const mem = [...MEM_ATTACHMENTS.values()].filter((a) => a.commentId === commentId);
+  for (const a of mem) {
+    await deleteObjectKey(a.r2Key).catch((err) => console.error('[comments] attachment object delete failed', err));
+    MEM_ATTACHMENTS.delete(a.id);
+  }
+  if (!isDbAvailable()) return;
+  try {
+    const rows = await db.select().from(commentAttachments).where(eq(commentAttachments.commentId, commentId));
+    for (const r of rows) {
+      await deleteObjectKey(r.r2Key).catch((err) => console.error('[comments] attachment object delete failed', err));
+    }
+    if (rows.length) await db.delete(commentAttachments).where(eq(commentAttachments.commentId, commentId));
+  } catch (err) {
+    console.error('[comments] attachment cleanup failed', err);
+    noteDbFailure();
+  }
+}
+
 function memList(novelId: string, chapter: number | undefined, visibleOnly: boolean): MemComment[] {
   return [...MEM.values()].filter((m) => {
     if (m.novelId !== novelId) return false;
@@ -322,6 +398,7 @@ function memToApi(m: MemComment, myVote: 1 | -1 | 0) {
     // must not be able to tell the two apart.
     author: { id: m.userId ?? 'anon', name: m.userName, ...(m.avatarUrl ? { avatarUrl: m.avatarUrl } : {}) },
     body: m.status === 'deleted' ? '[محذوف]' : m.body,
+    attachments: m.status === 'deleted' ? [] : memAttachmentsFor(m.id),
     likes: m.likesCount, repliesCount: m.repliesCount, myVote,
     isEdited: m.editedAt != null || m.editCount > 0,
     status: m.status === 'deleted' ? 'deleted' : m.status === 'pending' ? 'pending' : 'visible',
@@ -331,9 +408,9 @@ function memToApi(m: MemComment, myVote: 1 | -1 | 0) {
 
 // ---------- shared guards ----------
 
-async function resolveWriter(c: any): Promise<{ userId: string; userName: string; avatarUrl?: string; isAdmin: boolean; cooldownS: number } | { error: Response }> {
+async function resolveWriter(c: any): Promise<{ userId: string; userName: string; avatarUrl?: string; isAdmin: boolean; cooldownS: number; plan: 'free' | 'pro' } | { error: Response }> {
   if (getEnv().syncOpen) {
-    return { userId: 'local-dev', userName: 'مستخدم محلي', isAdmin: true, cooldownS: 0 };
+    return { userId: 'local-dev', userName: 'مستخدم محلي', isAdmin: true, cooldownS: 0, plan: 'free' };
   }
   const caller = await getCaller(c);
   if (!caller.row) return { error: c.json({ success: false, code: 'unauthorized', error: 'غير مصرح: مطلوب تسجيل الدخول' }, 401) };
@@ -344,6 +421,7 @@ async function resolveWriter(c: any): Promise<{ userId: string; userName: string
     avatarUrl: caller.row.avatarUrl ?? undefined,
     isAdmin: caller.isAdmin,
     cooldownS: caller.isAdmin ? OWNER_COOLDOWN_S : POST_COOLDOWN_S,
+    plan: effectiveReadingPlan(caller.row, Date.now()),
   };
 }
 
@@ -724,12 +802,14 @@ commentsNovelsRouter.get('/:novelId/comments', optionalAuth, async (c) => {
       const extra = await buildAuthorLookup(missingPreviewUids);
       lookup = new Map([...pageLookup, ...extra]);
     }
+    const attachmentIdsAll = [...page.map((r) => r.id), ...[...previews.values()].flat().map((k) => k.id)];
+    const attachmentsByComment = attachmentIdsAll.length ? await fetchAttachmentsFor(attachmentIdsAll) : new Map<number, ApiAttachment[]>();
     const data = page.map((r) => ({
-      ...toApi(r, authorOf(r.userId, lookup), (liked.has(r.id) ? 1 : 0) as 1 | -1 | 0),
+      ...toApi(r, authorOf(r.userId, lookup), (liked.has(r.id) ? 1 : 0) as 1 | -1 | 0, attachmentsByComment.get(r.id) ?? []),
       // The window selected the NEWEST 2 plus their ancestor chain; render the
       // whole connected subtree oldest→newest.
       preview: (previews.get(r.id) ?? [])
-        .map((k) => toApi(k, authorOf(k.userId, lookup), 0))
+        .map((k) => toApi(k, authorOf(k.userId, lookup), 0, attachmentsByComment.get(k.id) ?? []))
         .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
           || Number(String(a.id).replace('app_', '')) - Number(String(b.id).replace('app_', ''))),
     }));
@@ -884,6 +964,7 @@ commentsNovelsRouter.get('/:novelId/comments/:commentId/replies', async (c) => {
     const hasMore = rows.length > limit;
     const page = hasMore ? rows.slice(0, limit) : rows;
     const lookup = await buildAuthorLookup(page.map((r) => r.userId).filter(Boolean) as string[]);
+    const attachmentsByComment = page.length ? await fetchAttachmentsFor(page.map((r) => r.id)) : new Map<number, ApiAttachment[]>();
     const last = page[page.length - 1];
     const nextCursor = last && hasMore ? encodeCursor({ t: new Date(last.createdAt as unknown as string).getTime(), i: last.id }) : null;
     // This endpoint always filters to status='visible' and takes no `status`
@@ -894,7 +975,7 @@ commentsNovelsRouter.get('/:novelId/comments/:commentId/replies', async (c) => {
     else { c.header('Cache-Control', 'public, max-age=60, stale-while-revalidate=60'); }
     return c.json({
       success: true, total: Number(countRes[0]?.n ?? page.length),
-      data: page.map((r) => toApi(r, authorOf(r.userId, lookup), 0)),
+      data: page.map((r) => toApi(r, authorOf(r.userId, lookup), 0, attachmentsByComment.get(r.id) ?? [])),
       pagination: { limit, nextCursor, hasMore },
     });
   } catch (err) {
@@ -909,7 +990,7 @@ commentsNovelsRouter.post('/:novelId/comments', prodGuard(requireAuth, rateLimit
   const novelId = c.req.param('novelId');
   const parsed = createCommentSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) return c.json({ success: false, code: 'invalid_payload', error: 'حقول غير صالحة', issues: parsed.error.issues }, 400);
-  const { body, chapterNumber, parentId } = parsed.data;
+  const { body, chapterNumber, parentId, attachmentIds } = parsed.data;
 
   const writer = await resolveWriter(c);
   if ('error' in writer) return writer.error;
@@ -924,10 +1005,32 @@ commentsNovelsRouter.post('/:novelId/comments', prodGuard(requireAuth, rateLimit
     return c.json({ success: false, code: 'chapter_not_found', error: 'الفصل غير موجود' }, 404);
   }
 
+  type ResolvedAttachment = { source: 'db' | 'mem'; id: string; kind: string; mimeType: string; publicUrl: string; width: number | null; height: number | null; durationMs: number | null };
+  const resolvedAttachments: ResolvedAttachment[] = [];
+  if (attachmentIds.length) {
+    const useMemAttachments = !isDbAvailable() || writer.userId === 'local-dev';
+    for (const aid of attachmentIds) {
+      let found: FoundAttachment | null = null;
+      try {
+        found = await findAttachment(aid, useMemAttachments);
+      } catch (err) {
+        console.error('[comments] attachment lookup failed', err);
+        noteDbFailure();
+        return c.json({ success: false, error: 'تعذر التحقق من المرفقات' }, 503);
+      }
+      if (!found) return c.json({ success: false, code: 'attachment_not_found', error: 'المرفق غير موجود' }, 400);
+      if (found.userId !== writer.userId) return c.json({ success: false, code: 'attachment_forbidden', error: 'غير مسموح' }, 403);
+      if (found.commentId != null) return c.json({ success: false, code: 'attachment_already_linked', error: 'المرفق مرتبط بتعليق بالفعل' }, 409);
+      resolvedAttachments.push({ source: useMemAttachments ? 'mem' : 'db', id: found.id, kind: found.kind, mimeType: found.mimeType, publicUrl: found.publicUrl, width: found.width ?? null, height: found.height ?? null, durationMs: found.durationMs ?? null });
+    }
+    const combo = validateAttachmentCombo(resolvedAttachments.map((r) => r.kind));
+    if (!combo.ok) return c.json({ success: false, code: combo.code, error: combo.error }, combo.status as any);
+  }
+
   const wait = await checkCooldown(writer.userId, writer.cooldownS);
   if (wait > 0) return c.json({ success: false, code: 'cooldown', error: 'مهلاً — انتظر قليلاً قبل التعليق التالي', retryAfter: wait }, 429);
   const hash = bodyHashHex(body.toLowerCase());
-  if (await isDuplicate(writer.userId, hash, novelId)) return c.json({ success: false, code: 'duplicate', error: 'تعليق مكرر' }, 409);
+  if (body && await isDuplicate(writer.userId, hash, novelId)) return c.json({ success: false, code: 'duplicate', error: 'تعليق مكرر' }, 409);
 
   const pending = shouldHoldForModeration(body);
   const status = pending ? 'pending' : 'visible';
@@ -977,6 +1080,10 @@ commentsNovelsRouter.post('/:novelId/comments', prodGuard(requireAuth, rateLimit
       createdAt: now, updatedAt: now, editedAt: null, deletedAt: null,
     };
     MEM.set(id, m);
+    for (const r of resolvedAttachments) {
+      const att = MEM_ATTACHMENTS.get(r.id);
+      if (att) att.commentId = id;
+    }
     if (parent) {
       const bump = (pid: number | null) => {
         if (pid == null) return;
@@ -1011,11 +1118,25 @@ commentsNovelsRouter.post('/:novelId/comments', prodGuard(requireAuth, rateLimit
         }).where(eq(comments.id, pid));
       }
     }
+    const dbAttachmentIds = resolvedAttachments.filter((r) => r.source === 'db').map((r) => r.id);
+    if (dbAttachmentIds.length) {
+      const linked = await db.update(commentAttachments).set({ commentId: row.id })
+        .where(and(inArray(commentAttachments.id, dbAttachmentIds), eq(commentAttachments.userId, writer.userId), sql`${commentAttachments.commentId} IS NULL`))
+        .returning();
+      if (linked.length !== dbAttachmentIds.length) {
+        await db.delete(comments).where(eq(comments.id, row.id));
+        return c.json({ success: false, code: 'attachment_already_linked', error: 'المرفق مرتبط بتعليق بالفعل' }, 409);
+      }
+    }
+    for (const r of resolvedAttachments) {
+      const att = MEM_ATTACHMENTS.get(r.id);
+      if (att) att.commentId = row.id;
+    }
     const lookup = new Map<string, { name: string; avatarUrl?: string }>();
     if (row.userId) lookup.set(row.userId, { name: writer.userName, avatarUrl: writer.avatarUrl });
     return c.json({
       success: true, message: pending ? 'تعليقك قيد المراجعة' : 'تم إضافة التعليق',
-      data: toApi(row, authorOf(row.userId, lookup), 0), needsModeration: pending,
+      data: toApi(row, authorOf(row.userId, lookup), 0, resolvedAttachments.map((r) => toApiAttachment(r))), needsModeration: pending,
     }, 201);
   } catch (err) {
     console.error('[comments] db insert failed', err);
@@ -1023,6 +1144,137 @@ commentsNovelsRouter.post('/:novelId/comments', prodGuard(requireAuth, rateLimit
     return c.json({ success: false, error: 'تعذر إضافة التعليق' }, 500);
   }
 });
+
+// ---------- comment media attachments ----------
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+async function countAttachmentsToday(userId: string, useMem: boolean): Promise<number> {
+  const dayStart = utcDayStart(Date.now());
+  if (useMem) {
+    return [...MEM_ATTACHMENTS.values()].filter((a) => a.userId === userId && new Date(a.createdAt) >= dayStart).length;
+  }
+  const [{ n }] = await db.select({ n: sql<number>`count(*)::int` }).from(commentAttachments)
+    .where(and(eq(commentAttachments.userId, userId), sql`${commentAttachments.createdAt} >= ${dayStart}`));
+  return Number(n ?? 0);
+}
+
+type FoundAttachment = {
+  id: string; userId: string; commentId: number | null; kind: string; mimeType: string;
+  r2Key: string; publicUrl: string; sizeBytes: number;
+  width?: number | null; height?: number | null; durationMs?: number | null;
+};
+
+async function findAttachment(id: string, useMem: boolean): Promise<FoundAttachment | null> {
+  if (useMem) {
+    const a = MEM_ATTACHMENTS.get(id);
+    return a ? { ...a } : null;
+  }
+  const rows = await db.select().from(commentAttachments).where(eq(commentAttachments.id, id)).limit(1);
+  return rows[0] ?? null;
+}
+
+async function handleAttachmentContent(c: any, attachmentId: string) {
+  if (!UUID_RE.test(attachmentId)) return c.json({ success: false, code: 'invalid_id', error: 'معرف غير صالح' }, 400);
+  const writer = await resolveWriter(c);
+  if ('error' in writer) return writer.error;
+  const useMem = !isDbAvailable() || writer.userId === 'local-dev';
+  let found: FoundAttachment | null;
+  try {
+    found = await findAttachment(attachmentId, useMem);
+  } catch (err) {
+    console.error('[comments] attachment lookup failed', err);
+    noteDbFailure();
+    return c.json({ success: false, code: 'storage_unavailable', error: 'تعذر التحقق' }, 503);
+  }
+  if (!found) return c.json({ success: false, code: 'attachment_not_found', error: 'المرفق غير موجود' }, 404);
+  if (found.userId !== writer.userId) return c.json({ success: false, code: 'attachment_forbidden', error: 'غير مسموح' }, 403);
+  if (found.commentId != null) return c.json({ success: false, code: 'attachment_already_linked', error: 'المرفق مرتبط بتعليق بالفعل' }, 409);
+
+  let buffer: Buffer;
+  const contentType = c.req.header('Content-Type') ?? '';
+  if (contentType.includes('multipart/form-data')) {
+    const body = await c.req.parseBody().catch(() => null);
+    const file = body?.['file'];
+    if (!file || !(file instanceof File)) return c.json({ success: false, code: 'invalid_payload', error: 'لم يتم إرسال ملف صالح' }, 400);
+    if (file.type && file.type !== found.mimeType) return c.json({ success: false, code: 'unsupported_mime', error: 'نوع الملف غير مطابق' }, 400);
+    buffer = Buffer.from(await file.arrayBuffer());
+  } else {
+    buffer = Buffer.from(await c.req.arrayBuffer().catch(() => new ArrayBuffer(0)));
+  }
+  if (!buffer.length) return c.json({ success: false, code: 'invalid_payload', error: 'لم يتم إرسال ملف صالح' }, 400);
+  if (buffer.length > maxBytesFor(found.kind as 'image' | 'audio', found.mimeType) || buffer.length > found.sizeBytes) {
+    return c.json({ success: false, code: 'file_too_large', error: 'حجم الملف يتجاوز الحد المسموح' }, 413);
+  }
+  const stored = await putObjectKey(found.r2Key, buffer, found.mimeType);
+  if (!stored) return c.json({ success: false, code: 'storage_unavailable', error: 'التخزين غير متاح' }, 503);
+  return c.json({ success: true, attachmentId: found.id, publicUrl: found.publicUrl, sizeBytes: buffer.length });
+}
+
+// POST /api/v1/comments/uploads/presign
+commentsRouter.post('/uploads/presign', prodGuard(requireAuth, rateLimit(60)), async (c) => {
+  const parsed = presignSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ success: false, code: 'invalid_payload', error: 'حقول غير صالحة', issues: parsed.error.issues }, 400);
+  const validated = validatePresignInput(parsed.data);
+  if (!validated.ok) return c.json({ success: false, code: validated.code, error: validated.error }, validated.status as any);
+  const input = validated.value;
+
+  const writer = await resolveWriter(c);
+  if ('error' in writer) return writer.error;
+  const useMem = !isDbAvailable() || writer.userId === 'local-dev';
+
+  try {
+    const quota = dailyAttachmentQuota(writer.plan);
+    const used = await countAttachmentsToday(writer.userId, useMem);
+    if (used >= quota) {
+      const retryAfter = Math.max(1, Math.ceil((utcDayStart(Date.now()).getTime() + 86_400_000 - Date.now()) / 1000));
+      return c.json({ success: false, code: 'attachment_quota_exceeded', error: 'تم بلوغ الحد اليومي لرفع المرفقات', retryAfter, limit: quota }, 429);
+    }
+  } catch (err) {
+    console.error('[comments] attachment quota check failed', err);
+    noteDbFailure();
+    if (!useMem) return c.json({ success: false, error: 'تعذر التحقق' }, 503);
+  }
+
+  const attachmentId = crypto.randomUUID();
+  const r2Key = buildCommentAttachmentKey(writer.userId, attachmentId, input.mimeType);
+  const publicUrl = publicUrlForKey(r2Key);
+  const width = input.kind === 'image' ? (input.width ?? null) : null;
+  const height = input.kind === 'image' ? (input.height ?? null) : null;
+  const durationMs = input.kind === 'audio' ? (input.durationMs ?? null) : null;
+
+  try {
+    if (useMem) {
+      MEM_ATTACHMENTS.set(attachmentId, {
+        id: attachmentId, userId: writer.userId, commentId: null, kind: input.kind, mimeType: input.mimeType,
+        r2Key, publicUrl, sizeBytes: input.sizeBytes, width, height, durationMs,
+        createdAt: new Date().toISOString(),
+      });
+    } else {
+      await db.insert(commentAttachments).values({
+        id: attachmentId, userId: writer.userId, commentId: null, kind: input.kind, mimeType: input.mimeType,
+        r2Key, publicUrl, sizeBytes: input.sizeBytes, width, height, durationMs,
+      });
+    }
+  } catch (err) {
+    console.error('[comments] attachment insert failed', err);
+    noteDbFailure();
+    return c.json({ success: false, error: 'تعذر إنشاء المرفق' }, 503);
+  }
+
+  const presigned = await presignPutObjectUrl(r2Key, input.mimeType);
+  const uploadUrl = presigned ?? `/api/v1/comments/uploads/${attachmentId}/content`;
+  return c.json({
+    success: true, attachmentId, uploadUrl, publicUrl, method: 'PUT',
+    headers: { 'Content-Type': input.mimeType },
+  });
+});
+
+// Fallback content upload used when no R2 presigner is available (same
+// server-mediated style as POST /api/v1/upload/image).
+commentsRouter.put('/uploads/:attachmentId/content', prodGuard(requireAuth, rateLimit(60)), async (c) => handleAttachmentContent(c, c.req.param('attachmentId')));
+commentsRouter.put('/uploads/:attachmentId', prodGuard(requireAuth, rateLimit(60)), async (c) => handleAttachmentContent(c, c.req.param('attachmentId')));
+commentsRouter.post('/uploads/:attachmentId/content', prodGuard(requireAuth, rateLimit(60)), async (c) => handleAttachmentContent(c, c.req.param('attachmentId')));
 
 // ---------- item routes (/api/v1/comments/:id) ----------
 
@@ -1062,7 +1314,8 @@ commentsRouter.patch('/:id', prodGuard(requireAuth, rateLimit(30)), async (c) =>
     const updated = (await db.select().from(comments).where(eq(comments.id, id)).limit(1))[0];
     const lookup = new Map<string, { name: string; avatarUrl?: string }>();
     if (updated.userId) lookup.set(updated.userId, { name: writer.userName, avatarUrl: writer.avatarUrl });
-    return c.json({ success: true, message: 'تم تعديل التعليق', data: toApi(updated, authorOf(updated.userId, lookup), 0) });
+    const atts = await fetchAttachmentsFor([updated.id]);
+    return c.json({ success: true, message: 'تم تعديل التعليق', data: toApi(updated, authorOf(updated.userId, lookup), 0, atts.get(updated.id) ?? []) });
   } catch (err) {
     console.error('[comments] db edit failed', err);
     noteDbFailure();
@@ -1091,6 +1344,7 @@ commentsRouter.delete('/:id', prodGuard(requireAuth, rateLimit(30)), async (c) =
     };
     bump(m.parentId);
     if (m.rootId !== m.parentId) bump(m.rootId);
+    await cleanupAttachmentsForComment(id);
     return c.json({ success: true, message: 'تم حذف التعليق' });
   }
   try {
@@ -1118,6 +1372,7 @@ commentsRouter.delete('/:id', prodGuard(requireAuth, rateLimit(30)), async (c) =
     if (writer.userId !== 'local-dev') {
       await db.insert(commentModLog).values({ commentId: id, action: 'delete', actorId: writer.userId });
     }
+    await cleanupAttachmentsForComment(id);
     return c.json({ success: true, message: 'تم حذف التعليق' });
   } catch (err) {
     console.error('[comments] db delete failed', err);
@@ -1243,7 +1498,8 @@ async function modTransition(c: any, id: number, action: 'hide' | 'restore' | 'a
     if (actorId) await db.insert(commentModLog).values({ commentId: id, action, actorId, reason: parsed.data.reason ?? null });
     const updated = (await db.select().from(comments).where(eq(comments.id, id)).limit(1))[0];
     const lookup = await buildAuthorLookup(updated.userId ? [updated.userId] : []);
-    return c.json({ success: true, message: 'تم', data: toApi(updated, authorOf(updated.userId, lookup), 0) });
+    const atts = await fetchAttachmentsFor([updated.id]);
+    return c.json({ success: true, message: 'تم', data: toApi(updated, authorOf(updated.userId, lookup), 0, atts.get(updated.id) ?? []) });
   } catch (err) {
     console.error('[comments] db mod failed', err);
     noteDbFailure();
@@ -1274,7 +1530,8 @@ adminCommentsRouter.get('/', prodGuard(requireAuth), async (c) => {
     const rows = await db.select().from(comments).where(eq(comments.status, status))
       .orderBy(desc(comments.createdAt)).limit(limit);
     const lookup = await buildAuthorLookup(rows.map((r) => r.userId).filter(Boolean) as string[]);
-    return c.json({ success: true, total: rows.length, data: rows.map((r) => toApi(r, authorOf(r.userId, lookup), 0)) });
+    const atts = rows.length ? await fetchAttachmentsFor(rows.map((r) => r.id)) : new Map<number, ApiAttachment[]>();
+    return c.json({ success: true, total: rows.length, data: rows.map((r) => toApi(r, authorOf(r.userId, lookup), 0, atts.get(r.id) ?? [])) });
   } catch (err) {
     console.error('[comments] admin queue failed', err);
     noteDbFailure();
@@ -1293,12 +1550,18 @@ adminCommentsRouter.delete('/:id/hard', prodGuard(requireAuth), async (c) => {
   if (!isDbAvailable()) {
     if (!MEM.has(id)) return c.json({ success: false, code: 'comment_not_found', error: 'التعليق غير موجود' }, 404);
     MEM.delete(id);
+    await cleanupAttachmentsForComment(id);
     return c.json({ success: true, message: 'تم الحذف النهائي' });
   }
   try {
     const rows = await db.select().from(comments).where(eq(comments.id, id)).limit(1);
     if (!rows[0]) return c.json({ success: false, code: 'comment_not_found', error: 'التعليق غير موجود' }, 404);
+    const attachmentKeys = (await db.select({ r2Key: commentAttachments.r2Key }).from(commentAttachments).where(eq(commentAttachments.commentId, id))).map((r) => r.r2Key);
     await db.delete(comments).where(eq(comments.id, id));
+    for (const key of attachmentKeys) {
+      await deleteObjectKey(key).catch((err) => console.error('[comments] attachment object delete failed', err));
+    }
+    await cleanupAttachmentsForComment(id);
     return c.json({ success: true, message: 'تم الحذف النهائي' });
   } catch (err) {
     console.error('[comments] hard delete failed', err);

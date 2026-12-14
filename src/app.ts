@@ -96,6 +96,23 @@ export function createApp() {
     }
     await next();
   });
+  app.get('/uploads/comments/:userId/:filename', async (c, next) => {
+    const userId = c.req.param('userId');
+    const name = c.req.param('filename');
+    if (!/^[0-9a-f-]{36}$/i.test(userId)) return c.json({ error: 'not found' }, 404);
+    if (!/^[\w.-]+\.(png|jpg|jpeg|webp|gif|mp4|aac|ogg|webm)$/i.test(name)) return c.json({ error: 'invalid filename' }, 400);
+    const bucket = (globalThis as any).__WORKER_BINDINGS__?.COVERS as
+      | { get: (k: string) => Promise<{ body: ReadableStream; httpMetadata?: { contentType?: string } } | null> }
+      | undefined;
+    if (bucket) {
+      const obj = await bucket.get(`comments/${userId}/${name}`);
+      if (obj) {
+        const type = obj.httpMetadata?.contentType ?? 'application/octet-stream';
+        return new Response(obj.body, { headers: { 'Content-Type': type, 'Cache-Control': 'public, max-age=31536000, immutable' } });
+      }
+    }
+    await next();
+  });
   // 3. Local disk (Node only; Workers has no filesystem).
   if (!isWorkersRuntime()) {
     app.use('/uploads/*', serveStatic({ root: './' }));
@@ -170,6 +187,7 @@ export function createApp() {
         commentReplies: 'GET /api/v1/novels/:novelId/comments/:commentId/replies',
         commentPost: 'POST /api/v1/novels/:novelId/comments',
         commentVote: 'POST /api/v1/comments/:id/vote',
+        commentAttachmentPresign: 'POST /api/v1/comments/uploads/presign',
       authorMine: 'GET /api/v1/author/mine?kind=author|translator',
       authorRequests: 'POST /api/v1/author/requests',
       myRequests: 'GET /api/v1/author/requests/mine',

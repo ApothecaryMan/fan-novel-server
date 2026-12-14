@@ -287,6 +287,7 @@ export const comments = pgTable('comments', {
   decidedBy: uuid('decided_by').references(() => users.id, { onDelete: 'set null' }),
   decidedReason: varchar('decided_reason', { length: 500 }),
 }, (t) => ({
+  bodyCheck: check('comments_body_check', sql`char_length(${t.body}) <= 2000`),
   rootsNewIdx: index('comments_roots_new').on(t.novelId, t.chapterNumber, t.createdAt, t.id),
   rootsTopIdx: index('comments_roots_top').on(t.novelId, t.chapterNumber, t.likesCount, t.id),
   threadIdx: index('comments_thread').on(t.rootId, t.createdAt, t.id),
@@ -314,6 +315,29 @@ export const commentModLog = pgTable('comment_mod_log', {
   reason: varchar('reason', { length: 500 }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+// 13a. Comment media attachments (images/GIFs and voice notes in R2).
+// commentId is NULL while the upload is pending (presigned, not yet submitted);
+// creating the comment links the rows atomically in the same request flow.
+// Soft-deleting a comment deletes these rows and their R2 objects.
+export const commentAttachments = pgTable('comment_attachments', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(),
+  commentId: bigint('comment_id', { mode: 'number' }).references(() => comments.id, { onDelete: 'cascade' }),
+  kind: varchar('kind', { length: 16 }).notNull(), // 'image' | 'audio'
+  mimeType: varchar('mime_type', { length: 64 }).notNull(),
+  r2Key: varchar('r2_key', { length: 255 }).notNull().unique(),
+  publicUrl: text('public_url').notNull(),
+  sizeBytes: integer('size_bytes').notNull(),
+  width: integer('width'),
+  height: integer('height'),
+  durationMs: integer('duration_ms'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  kindCheck: check('comment_attachments_kind_check', sql`${t.kind} in ('image', 'audio')`),
+  commentIdx: index('comment_attachments_comment_idx').on(t.commentId),
+  userCreatedIdx: index('comment_attachments_user_created_idx').on(t.userId, t.createdAt),
+}));
 
 // 13b. Achievement unlock deltas (client-evaluated, cosmetic v1).
 // One row per (user, achievement). Push merges MIN(first_seen_at) and
