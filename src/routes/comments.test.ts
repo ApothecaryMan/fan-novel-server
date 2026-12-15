@@ -149,6 +149,30 @@ describe('comments API (memory fallback, open mode)', () => {
     expect(body.data.status).toBe('pending');
   });
 
+  it('same clientId replays the original comment without duplicate or cooldown', async () => {
+    const app = openApp();
+    const novel = `idem_${Date.now()}`;
+    const payload = JSON.stringify({ body: 'تعليق مكرر الإرسال', clientId: `client-${Date.now()}-abcd` });
+    const post = () => app.request(`/api/v1/novels/${novel}/comments`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload,
+    });
+    const first = await post();
+    expect(first.status).toBe(201);
+    const firstBody: any = await first.json();
+    expect(firstBody.success).toBe(true);
+
+    const second = await post();
+    expect(second.status).toBe(200);
+    const secondBody: any = await second.json();
+    expect(secondBody.success).toBe(true);
+    expect(secondBody.data.id).toBe(firstBody.data.id);
+
+    const list: any = await (await app.request(`/api/v1/novels/${novel}/comments`)).json();
+    expect(list.total).toBe(1);
+    expect(list.data).toHaveLength(1);
+    expect(list.data[0].id).toBe(firstBody.data.id);
+  });
+
   it('chapter scope: default novel-only, ?chapter selects, reply inherits', async () => {
     const app = openApp();
     const novel = `ch_${Date.now()}`;

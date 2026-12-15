@@ -1,4 +1,4 @@
-import { sql } from 'drizzle-orm';
+import { sql, isNotNull } from 'drizzle-orm';
 import { pgTable, varchar, text, integer, smallint, real, boolean, timestamp, uuid, jsonb, bigint, uniqueIndex, index, check, primaryKey, foreignKey } from 'drizzle-orm/pg-core';
 import type { ProfileDecorations } from '../domain/profileDecorations.js';
 
@@ -275,6 +275,7 @@ export const comments = pgTable('comments', {
   depth: smallint('depth').default(0).notNull(),
   body: text('body').notNull(),
   bodyHash: varchar('body_hash', { length: 64 }).notNull(),
+  clientId: varchar('client_id', { length: 64 }),
   status: varchar('status', { length: 20 }).default('visible').notNull(), // visible|pending|hidden|deleted
   likesCount: integer('likes_count').default(0).notNull(),
   repliesCount: integer('replies_count').default(0).notNull(),
@@ -293,6 +294,7 @@ export const comments = pgTable('comments', {
   threadIdx: index('comments_thread').on(t.rootId, t.createdAt, t.id),
   parentIdx: index('comments_parent').on(t.parentId, t.createdAt, t.id),
   userIdx: index('comments_user').on(t.userId, t.createdAt, t.id),
+  userClientIdUq: uniqueIndex('comments_user_client_id_uq').on(t.userId, t.clientId).where(isNotNull(t.clientId)),
 }));
 
 // 11. Comment votes (like/dislike). PK doubles as toggle uniqueness guard.

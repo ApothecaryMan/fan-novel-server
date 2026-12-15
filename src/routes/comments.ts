@@ -120,6 +120,7 @@ const createCommentSchema = z
     chapterNumber: z.number().int().min(1).optional(),
     parentId: z.number().int().min(1).nullable().optional(),
     attachmentIds: z.array(z.string().uuid()).max(4).refine((ids) => new Set(ids).size === ids.length, { message: 'معرفات مرفقات مكررة' }).optional().default([]),
+    clientId: z.string().trim().min(8).max(64).optional(),
   })
   .strict()
   .refine((v) => v.body.length > 0 || v.attachmentIds.length > 0, { message: 'نص التعليق مطلوب', path: ['body'] });
@@ -315,7 +316,7 @@ interface MemComment {
   id: number; novelId: string; chapterNumber: number | null;
   userId: string | null; userName: string; avatarUrl?: string;
   parentId: number | null; rootId: number | null; depth: number;
-  body: string; bodyHash: string; status: string;
+  body: string; bodyHash: string; clientId?: string | null; status: string;
   likesCount: number; repliesCount: number; reportsCount: number; editCount: number;
   createdAt: string; updatedAt: string; editedAt: string | null; deletedAt: string | null;
 }
@@ -598,6 +599,16 @@ async function isDuplicate(userId: string, hash: string, novelId: string): Promi
   const mine = userId === 'local-dev' ? pool : pool.filter((m) => m.userId === userId);
   const check = (userId === 'local-dev' ? pool : mine).slice(0, 3);
   return check.some((m) => m.bodyHash === hash);
+}
+
+function isClientIdUniqueViolation(err: unknown): boolean {
+  const e = err as { cause?: { code?: string; constraint_name?: string; constraint?: string; message?: string }; code?: string; constraint_name?: string; constraint?: string; message?: string };
+  const cause = e?.cause ?? e;
+  if (String(cause?.code ?? e?.code) !== '23505') return false;
+  const constraint = String(cause?.constraint_name ?? cause?.constraint ?? e?.constraint_name ?? e?.constraint ?? '');
+  if (constraint) return constraint === 'comments_user_client_id_uq';
+  const msg = String(cause?.message ?? e?.message ?? '');
+  return !msg || msg.includes('comments_user_client_id_uq');
 }
 
 type NovelCheck = 'exists' | 'missing' | 'unknown';
@@ -898,6 +909,7 @@ commentsNovelsRouter.get('/:novelId/comments', optionalAuth, async (c) => {
           deletedAt: w.deleted_at ? new Date(w.deleted_at) : null,
           decidedBy: w.decided_by,
           decidedReason: w.decided_reason,
+          clientId: w.client_id ?? null,
         } as CommentRow;
         const rk = k.rootId as unknown as number;
         // The bound now lives in the statement: ≤2 picked rows (rn <= 2) plus
@@ -1103,7 +1115,7 @@ commentsNovelsRouter.post('/:novelId/comments', prodGuard(requireAuth, rateLimit
   const novelId = c.req.param('novelId');
   const parsed = createCommentSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) return c.json({ success: false, code: 'invalid_payload', error: 'حقول غير صالحة', issues: parsed.error.issues }, 400);
-  const { body, chapterNumber, parentId, attachmentIds } = parsed.data;
+  const { body, chapterNumber, parentId, attachmentIds, clientId } = parsed.data;
 
   const writer = await resolveWriter(c);
   if ('error' in writer) return writer.error;
@@ -1116,6 +1128,39 @@ commentsNovelsRouter.post('/:novelId/comments', prodGuard(requireAuth, rateLimit
   }
   if (chapterNumber !== undefined && !(await chapterExists(novelId, chapterNumber))) {
     return c.json({ success: false, code: 'chapter_not_found', error: 'الفصل غير موجود' }, 404);
+  }
+
+  const storedUserId = writer.userId === 'local-dev' ? null : writer.userId;
+  const existingByClientId = async (): Promise<Response | null> => {
+    if (!clientId) return null;
+    if (!isDbAvailable()) {
+      const existing = [...MEM.values()].find((m) => m.userId === storedUserId && m.clientId === clientId);
+      if (!existing || existing.novelId !== novelId) return null;
+      const pendingExisting = existing.status === 'pending';
+      return c.json({ success: true, message: pendingExisting ? 'تعليقك قيد المراجعة' : 'تم إضافة التعليق', data: memToApi(existing, 0), needsModeration: pendingExisting }, 200);
+    }
+    let existing: CommentRow | undefined;
+    try {
+      const rows = await db.select().from(comments).where(and(
+        storedUserId ? eq(comments.userId, storedUserId) : sql`${comments.userId} IS NULL`,
+        eq(comments.clientId, clientId),
+      )).limit(1);
+      existing = rows[0];
+    } catch (err) {
+      console.error('[comments] clientId lookup failed', err);
+      noteDbFailure();
+      return null;
+    }
+    if (!existing || existing.novelId !== novelId) return null;
+    const atts = await fetchAttachmentsFor([existing.id]);
+    const lookup = new Map<string, { name: string; avatarUrl?: string }>();
+    if (existing.userId) lookup.set(existing.userId, { name: writer.userName, avatarUrl: writer.avatarUrl });
+    const pendingExisting = existing.status === 'pending';
+    return c.json({ success: true, message: pendingExisting ? 'تعليقك قيد المراجعة' : 'تم إضافة التعليق', data: toApi(existing, authorOf(existing.userId, lookup), 0, atts.get(existing.id) ?? []), needsModeration: pendingExisting }, 200);
+  };
+  if (clientId) {
+    const replay = await existingByClientId();
+    if (replay) return replay;
   }
 
   type ResolvedAttachment = { source: 'db' | 'mem'; id: string; kind: string; mimeType: string; publicUrl: string; width: number | null; height: number | null; durationMs: number | null };
@@ -1188,7 +1233,7 @@ commentsNovelsRouter.post('/:novelId/comments', prodGuard(requireAuth, rateLimit
       id, novelId, chapterNumber: parent ? (effectiveChapter ?? null) : (chapterNumber ?? null),
       userId: writer.userId === 'local-dev' ? null : writer.userId, userName: writer.userName, avatarUrl: writer.avatarUrl,
       parentId: parent ? parent.id : null, rootId, depth: parent ? (parent.depth ?? 0) + 1 : 0,
-      body, bodyHash: hash, status, likesCount: 0,
+      body, bodyHash: hash, clientId: clientId ?? null, status, likesCount: 0,
       repliesCount: 0, reportsCount: 0, editCount: 0,
       createdAt: now, updatedAt: now, editedAt: null, deletedAt: null,
     };
@@ -1218,7 +1263,7 @@ commentsNovelsRouter.post('/:novelId/comments', prodGuard(requireAuth, rateLimit
       novelId, chapterNumber: replyChapter,
       userId: writer.userId === 'local-dev' ? null : writer.userId,
       parentId: parent ? parent.id : null, rootId, depth,
-      body, bodyHash: hash, status,
+      body, bodyHash: hash, clientId: clientId ?? null, status,
       createdAt: now, updatedAt: now,
     }).returning();
     const row = inserted[0];
@@ -1252,6 +1297,10 @@ commentsNovelsRouter.post('/:novelId/comments', prodGuard(requireAuth, rateLimit
       data: toApi(row, authorOf(row.userId, lookup), 0, resolvedAttachments.map((r) => toApiAttachment(r))), needsModeration: pending,
     }, 201);
   } catch (err) {
+    if (clientId && isClientIdUniqueViolation(err)) {
+      const replay = await existingByClientId().catch(() => null);
+      if (replay) return replay;
+    }
     console.error('[comments] db insert failed', err);
     noteDbFailure();
     return c.json({ success: false, error: 'تعذر إضافة التعليق' }, 500);
