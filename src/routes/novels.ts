@@ -358,13 +358,20 @@ novelsRouter.delete('/:id', prodGuard(requireAuthOrPat, ensureNovelOwner()), asy
   const id = c.req.param('id');
   if (isDbAvailable()) {
     try {
+      const rows = await db.select({ coverUrl: novels.coverUrl }).from(novels).where(eq(novels.id, id)).limit(1);
+      const prevCover = rows[0]?.coverUrl as string | null | undefined;
       await db.delete(novels).where(eq(novels.id, id));
+      const oldKey = parseUploadKey(prevCover);
+      if (oldKey) await deleteUploadKey(oldKey);
       return c.json({ success: true, message: 'تم حذف الرواية بنجاح' });
     } catch (err) {
       console.error('[novels] db delete failed', err); noteDbFailure();
     }
   }
   if (!NOVELS_STORE.has(id) && !isDbAvailable()) return c.json({ success: false, error: 'الرواية غير موجودة' }, 404);
+  const prevMemCover = NOVELS_STORE.get(id)?.coverUrl;
   NOVELS_STORE.delete(id);
+  const oldKey = parseUploadKey(prevMemCover);
+  if (oldKey) await deleteUploadKey(oldKey);
   return c.json({ success: true, message: 'تم حذف الرواية بنجاح' });
 });

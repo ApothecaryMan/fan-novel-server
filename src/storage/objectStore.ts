@@ -12,6 +12,7 @@ const MIME_EXT: Record<string, string> = {
 const KEY_RE = /^(covers|avatars|banners)\/[\w.\-]+\.(png|jpg|jpeg|webp|gif)$/i;
 const COMMENT_KEY_RE = /^comments\/[\w-]+\/[\w.\-]+\.(png|jpg|jpeg|webp|gif|mp4|aac|ogg|webm)$/i;
 const REL_URL_RE = /^\/uploads\/(covers|avatars|banners)\/([\w.\-]+\.(png|jpg|jpeg|webp|gif))$/i;
+const UUID_FILENAME_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpg|jpeg|webp|gif)$/i;
 
 function isOwnedKey(key: string): boolean {
   return KEY_RE.test(key) || COMMENT_KEY_RE.test(key);
@@ -147,6 +148,34 @@ export function parseUploadKey(url: string | null | undefined): string | null {
       if (value.startsWith(prefix)) {
         const rest = value.slice(prefix.length);
         if (KEY_RE.test(rest)) return rest;
+      }
+    }
+  } catch {
+    // Env may be unavailable in pure unit tests; continue to absolute URL check.
+  }
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      const m = REL_URL_RE.exec(parsed.pathname);
+      if (m) {
+        const host = parsed.hostname.toLowerCase();
+        const isLocalOrWorkers = host === 'localhost' || host === '127.0.0.1' || host.endsWith('.workers.dev');
+        let matchesEnvOrigin = false;
+        try {
+          const env = getEnv();
+          for (const base of [env.R2_PUBLIC_URL, env.R2_ENDPOINT]) {
+            if (!base) continue;
+            if (new URL(base).origin === parsed.origin) {
+              matchesEnvOrigin = true;
+              break;
+            }
+          }
+        } catch {
+          // Ignore missing env.
+        }
+        if (UUID_FILENAME_RE.test(m[2]) || isLocalOrWorkers || matchesEnvOrigin) {
+          return `${m[1]}/${m[2]}`;
+        }
       }
     }
   } catch {
