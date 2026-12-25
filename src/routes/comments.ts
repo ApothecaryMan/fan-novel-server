@@ -25,7 +25,7 @@ export const commentsNovelsRouter = new Hono();
 export const commentsRouter = new Hono();
 export const adminCommentsRouter = new Hono();
 
-export const MAX_DEPTH = 3;
+export const MAX_DEPTH = 20;
 const EDIT_WINDOW_MS = 15 * 60_000;
 const MAX_EDITS = 5;
 const POST_COOLDOWN_S = 30;
@@ -539,66 +539,63 @@ async function resolveWriter(c: any): Promise<{ userId: string; userName: string
   };
 }
 
-async function checkCooldown(userId: string, cooldownS: number): Promise<number> {
-  if (!cooldownS) return 0;
+type RateAndDupResult = { wait: number; duplicate: boolean };
+/** Single query fetching recent rows for both cooldown and duplicate checks, with 24h cap in parallel. */
+async function checkCooldownAndDuplicate(
+  userId: string,
+  cooldownS: number,
+  hash: string,
+  novelId: string,
+  checkDup: boolean,
+): Promise<RateAndDupResult> {
   if (isDbAvailable()) {
     try {
-      const rows = await db
-        .select({ createdAt: comments.createdAt })
-        .from(comments)
-        .where(eq(comments.userId, userId))
-        .orderBy(desc(comments.createdAt))
-        .limit(4);
-      if (!rows.length) return 0;
-      const last = new Date(rows[0].createdAt as unknown as string).getTime();
-      const wait = Math.ceil(cooldownS - (Date.now() - last) / 1000);
-      if (wait > 0) return wait;
+      const recentPromise = userId === 'local-dev'
+        ? (checkDup
+            ? db
+                .select({ createdAt: comments.createdAt, bodyHash: comments.bodyHash })
+                .from(comments)
+                .where(eq(comments.novelId, novelId))
+                .orderBy(desc(comments.createdAt))
+                .limit(3)
+            : Promise.resolve([]))
+        : db
+            .select({ createdAt: comments.createdAt, bodyHash: comments.bodyHash })
+            .from(comments)
+            .where(eq(comments.userId, userId))
+            .orderBy(desc(comments.createdAt))
+            .limit(3);
       const dayAgo = new Date(Date.now() - 24 * 3600_000);
-      const [{ n }] = await db
-        .select({ n: sql<number>`count(*)::int` })
-        .from(comments)
-        .where(and(eq(comments.userId, userId), sql`${comments.createdAt} > ${dayAgo}`));
-      if (Number(n) >= DAILY_CAP) return 3600;
-      return 0;
+      const capPromise = cooldownS > 0 && userId !== 'local-dev'
+        ? db
+            .select({ n: sql<number>`count(*)::int` })
+            .from(comments)
+            .where(and(eq(comments.userId, userId), sql`${comments.createdAt} > ${dayAgo}`))
+        : Promise.resolve([{ n: 0 }]);
+
+      const [rows, capRows] = await Promise.all([recentPromise, capPromise]);
+      const duplicate = checkDup && rows.some((r) => r.bodyHash === hash);
+      if (cooldownS > 0 && userId !== 'local-dev' && rows.length > 0) {
+        const last = new Date(rows[0].createdAt as unknown as string).getTime();
+        const wait = Math.ceil(cooldownS - (Date.now() - last) / 1000);
+        if (wait > 0) return { wait, duplicate };
+        if (Number(capRows[0]?.n ?? 0) >= DAILY_CAP) return { wait: 3600, duplicate };
+      }
+      return { wait: 0, duplicate };
     } catch (err) {
-      console.error('[comments] cooldown check failed', err);
+      console.error('[comments] cooldown/dup check failed', err);
       noteDbFailure();
     }
   }
-  const mine = [...MEM.values()].filter((m) => m.userId === userId).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  if (!mine.length) return 0;
-  const wait = Math.ceil(cooldownS - (Date.now() - new Date(mine[0].createdAt).getTime()) / 1000);
-  return wait > 0 ? wait : 0;
-}
-
-async function isDuplicate(userId: string, hash: string, novelId: string): Promise<boolean> {
-  if (isDbAvailable()) {
-    try {
-      if (userId === 'local-dev') {
-        const rows = await db
-          .select({ bodyHash: comments.bodyHash })
-          .from(comments)
-          .where(eq(comments.novelId, novelId))
-          .orderBy(desc(comments.createdAt))
-          .limit(3);
-        return rows.some((r) => r.bodyHash === hash);
-      }
-      const rows = await db
-        .select({ bodyHash: comments.bodyHash })
-        .from(comments)
-        .where(eq(comments.userId, userId))
-        .orderBy(desc(comments.createdAt))
-        .limit(3);
-      return rows.some((r) => r.bodyHash === hash);
-    } catch {
-      return false;
-    }
-  }
   const pool = [...MEM.values()].filter((m) => m.novelId === novelId)
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 3);
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   const mine = userId === 'local-dev' ? pool : pool.filter((m) => m.userId === userId);
-  const check = (userId === 'local-dev' ? pool : mine).slice(0, 3);
-  return check.some((m) => m.bodyHash === hash);
+  const wait = cooldownS > 0 && mine.length > 0
+    ? Math.max(0, Math.ceil(cooldownS - (Date.now() - new Date(mine[0].createdAt).getTime()) / 1000))
+    : 0;
+  const dupPool = (userId === 'local-dev' ? pool : mine).slice(0, 3);
+  const duplicate = checkDup && dupPool.some((m) => m.bodyHash === hash);
+  return { wait, duplicate };
 }
 
 function isClientIdUniqueViolation(err: unknown): boolean {
@@ -611,36 +608,33 @@ function isClientIdUniqueViolation(err: unknown): boolean {
   return !msg || msg.includes('comments_user_client_id_uq');
 }
 
-type NovelCheck = 'exists' | 'missing' | 'unknown';
-async function novelExists(novelId: string): Promise<NovelCheck> {
+type NovelState = 'open' | 'closed' | 'missing' | 'unknown';
+/** Single query returning whether the novel exists and has comments enabled. */
+async function novelState(novelId: string): Promise<NovelState> {
   if (isDbAvailable()) {
     try {
-      const rows = await db.select({ id: novels.id }).from(novels).where(eq(novels.id, novelId)).limit(1);
-      return rows[0] ? 'exists' : 'missing';
-    } catch (err) {
-      console.error('[comments] novel lookup failed', err);
-      noteDbFailure();
-      return 'unknown'; // DB error: caller returns 503, never masks as exists
-    }
-  }
-  return 'exists'; // memory fallback accepts any novel id
-}
-
-/** Novel comments switch. Pre-migration NULL rows read as open. */
-async function novelCommentsOpen(novelId: string): Promise<'open' | 'closed' | 'unknown'> {
-  if (isDbAvailable()) {
-    try {
-      const rows = await db.select({ open: novels.commentsEnabled }).from(novels).where(eq(novels.id, novelId)).limit(1);
-      if (!rows[0]) return 'unknown'; // novelCheck already 404s genuinely missing rows
+      const rows = await db
+        .select({ open: novels.commentsEnabled })
+        .from(novels)
+        .where(eq(novels.id, novelId))
+        .limit(1);
+      if (!rows[0]) return 'missing';
       return rows[0].open === false ? 'closed' : 'open';
     } catch (err) {
-      console.error('[comments] comments-enabled lookup failed', err);
+      console.error('[comments] novel lookup failed', err);
       noteDbFailure();
       return 'unknown';
     }
   }
   const mem = NOVELS_STORE.get(novelId);
   return mem && (mem as { commentsEnabled?: boolean }).commentsEnabled === false ? 'closed' : 'open';
+}
+
+type NovelCheck = 'exists' | 'missing' | 'unknown';
+async function novelExists(novelId: string): Promise<NovelCheck> {
+  const s = await novelState(novelId);
+  if (s === 'missing' || s === 'unknown') return s;
+  return 'exists';
 }
 
 async function chapterExists(novelId: string, chapterNumber: number): Promise<boolean> {
@@ -1120,17 +1114,10 @@ commentsNovelsRouter.post('/:novelId/comments', prodGuard(requireAuth, rateLimit
   const writer = await resolveWriter(c);
   if ('error' in writer) return writer.error;
 
-  const novelCheck = await novelExists(novelId);
-  if (novelCheck === 'missing') return c.json({ success: false, code: 'novel_not_found', error: 'الرواية غير موجودة' }, 404);
-  if (novelCheck === 'unknown') return c.json({ success: false, code: 'novel_not_found', error: 'تعذر التحقق' }, 503);
-  if ((await novelCommentsOpen(novelId)) === 'closed') {
-    return c.json({ success: false, code: 'comments_closed', error: 'التعليقات مغلقة لهذه الرواية' }, 403);
-  }
-  if (chapterNumber !== undefined && !(await chapterExists(novelId, chapterNumber))) {
-    return c.json({ success: false, code: 'chapter_not_found', error: 'الفصل غير موجود' }, 404);
-  }
-
   const storedUserId = writer.userId === 'local-dev' ? null : writer.userId;
+  const hash = bodyHashHex(body.toLowerCase());
+  const useMemAttachments = !isDbAvailable() || writer.userId === 'local-dev';
+
   const existingByClientId = async (): Promise<Response | null> => {
     if (!clientId) return null;
     if (!isDbAvailable()) {
@@ -1158,24 +1145,51 @@ commentsNovelsRouter.post('/:novelId/comments', prodGuard(requireAuth, rateLimit
     const pendingExisting = existing.status === 'pending';
     return c.json({ success: true, message: pendingExisting ? 'تعليقك قيد المراجعة' : 'تم إضافة التعليق', data: toApi(existing, authorOf(existing.userId, lookup), 0, atts.get(existing.id) ?? []), needsModeration: pendingExisting }, 200);
   };
-  if (clientId) {
-    const replay = await existingByClientId();
-    if (replay) return replay;
+
+  // Run all independent validation lookups in one parallel wave instead of 7+ sequential round-trips.
+  const [nState, chapOk, rateAndDup, attLookupResult, parentLookupResult] = await Promise.all([
+    novelState(novelId),
+    chapterNumber !== undefined ? chapterExists(novelId, chapterNumber) : Promise.resolve(true),
+    checkCooldownAndDuplicate(writer.userId, writer.cooldownS, hash, novelId, Boolean(body)),
+    attachmentIds.length
+      ? findAttachments(attachmentIds, useMemAttachments).then(
+          (map) => ({ ok: true as const, map }),
+          (err) => ({ ok: false as const, err }),
+        )
+      : Promise.resolve({ ok: true as const, map: new Map<string, FoundAttachment>() }),
+    parentId != null
+      ? (isDbAvailable()
+          ? db.select().from(comments).where(eq(comments.id, parentId)).limit(1).then(
+              (rows) => rows[0] ?? null,
+              (err) => {
+                console.error('[comments] parent lookup failed', err);
+                noteDbFailure();
+                return null;
+              },
+            )
+          : Promise.resolve(MEM.get(parentId) ?? null))
+      : Promise.resolve(null),
+  ]);
+
+  if (nState === 'missing') return c.json({ success: false, code: 'novel_not_found', error: 'الرواية غير موجودة' }, 404);
+  if (nState === 'unknown') return c.json({ success: false, code: 'novel_not_found', error: 'تعذر التحقق' }, 503);
+  if (nState === 'closed') {
+    return c.json({ success: false, code: 'comments_closed', error: 'التعليقات مغلقة لهذه الرواية' }, 403);
+  }
+  if (chapterNumber !== undefined && !chapOk) {
+    return c.json({ success: false, code: 'chapter_not_found', error: 'الفصل غير موجود' }, 404);
   }
 
   type ResolvedAttachment = { source: 'db' | 'mem'; id: string; kind: string; mimeType: string; publicUrl: string; width: number | null; height: number | null; durationMs: number | null };
   const resolvedAttachments: ResolvedAttachment[] = [];
   if (attachmentIds.length) {
-    const useMemAttachments = !isDbAvailable() || writer.userId === 'local-dev';
+    if (!attLookupResult.ok) {
+      console.error('[comments] attachment lookup failed', attLookupResult.err);
+      noteDbFailure();
+      return c.json({ success: false, error: 'تعذر التحقق من المرفقات' }, 503);
+    }
     for (const aid of attachmentIds) {
-      let found: FoundAttachment | null = null;
-      try {
-        found = await findAttachment(aid, useMemAttachments);
-      } catch (err) {
-        console.error('[comments] attachment lookup failed', err);
-        noteDbFailure();
-        return c.json({ success: false, error: 'تعذر التحقق من المرفقات' }, 503);
-      }
+      const found = attLookupResult.map.get(aid) ?? null;
       if (!found) return c.json({ success: false, code: 'attachment_not_found', error: 'المرفق غير موجود' }, 400);
       if (found.userId !== writer.userId) return c.json({ success: false, code: 'attachment_forbidden', error: 'غير مسموح' }, 403);
       if (found.commentId != null) return c.json({ success: false, code: 'attachment_already_linked', error: 'المرفق مرتبط بتعليق بالفعل' }, 409);
@@ -1185,29 +1199,24 @@ commentsNovelsRouter.post('/:novelId/comments', prodGuard(requireAuth, rateLimit
     if (!combo.ok) return c.json({ success: false, code: combo.code, error: combo.error }, combo.status as any);
   }
 
-  const wait = await checkCooldown(writer.userId, writer.cooldownS);
-  if (wait > 0) return c.json({ success: false, code: 'cooldown', error: 'مهلاً — انتظر قليلاً قبل التعليق التالي', retryAfter: wait }, 429);
-  const hash = bodyHashHex(body.toLowerCase());
-  if (body && await isDuplicate(writer.userId, hash, novelId)) return c.json({ success: false, code: 'duplicate', error: 'تعليق مكرر' }, 409);
+  if (rateAndDup.wait > 0 || (body && rateAndDup.duplicate)) {
+    if (clientId) {
+      const replay = await existingByClientId();
+      if (replay) return replay;
+    }
+    if (rateAndDup.wait > 0) {
+      return c.json({ success: false, code: 'cooldown', error: 'مهلاً — انتظر قليلاً قبل التعليق التالي', retryAfter: rateAndDup.wait }, 429);
+    }
+    return c.json({ success: false, code: 'duplicate', error: 'تعليق مكرر' }, 409);
+  }
 
   const pending = shouldHoldForModeration(body);
   const status = pending ? 'pending' : 'visible';
 
   // Reply validation + thread resolution
-  let parent: CommentRow | MemComment | null = null;
+  let parent: CommentRow | MemComment | null = parentLookupResult;
   let effectiveChapter: number | null | undefined;
   if (parentId != null) {
-    if (isDbAvailable()) {
-      try {
-        const rows = await db.select().from(comments).where(eq(comments.id, parentId)).limit(1);
-        parent = rows[0] ?? null;
-      } catch (err) {
-        console.error('[comments] parent lookup failed', err);
-        noteDbFailure();
-      }
-    } else {
-      parent = MEM.get(parentId) ?? null;
-    }
     if (!parent) return c.json({ success: false, code: 'parent_not_found', error: 'التعليق الأب غير موجود' }, 404);
     if (parent.novelId !== novelId) return c.json({ success: false, code: 'parent_wrong_novel', error: 'التعليق الأب من رواية أخرى' }, 400);
     const pChapter = (parent as CommentRow).chapterNumber ?? (parent as MemComment).chapterNumber ?? null;
@@ -1267,24 +1276,34 @@ commentsNovelsRouter.post('/:novelId/comments', prodGuard(requireAuth, rateLimit
       createdAt: now, updatedAt: now,
     }).returning();
     const row = inserted[0];
-    if (parent) {
-      const bumpIds = [parent.id, rootId].filter((x): x is number => x != null);
-      for (const pid of [...new Set(bumpIds)]) {
-        await db.update(comments).set({
-          repliesCount: sql`${comments.repliesCount} + 1`,
-          updatedAt: new Date(),
-        }).where(eq(comments.id, pid));
-      }
-    }
+    const bumpIds = parent
+      ? [...new Set([parent.id, rootId].filter((x): x is number => x != null))]
+      : [];
     const dbAttachmentIds = resolvedAttachments.filter((r) => r.source === 'db').map((r) => r.id);
-    if (dbAttachmentIds.length) {
-      const linked = await db.update(commentAttachments).set({ commentId: row.id })
-        .where(and(inArray(commentAttachments.id, dbAttachmentIds), eq(commentAttachments.userId, writer.userId), sql`${commentAttachments.commentId} IS NULL`))
-        .returning();
-      if (linked.length !== dbAttachmentIds.length) {
-        await db.delete(comments).where(eq(comments.id, row.id));
-        return c.json({ success: false, code: 'attachment_already_linked', error: 'المرفق مرتبط بتعليق بالفعل' }, 409);
-      }
+    const [, linked] = await Promise.all([
+      bumpIds.length
+        ? db.update(comments).set({
+            repliesCount: sql`${comments.repliesCount} + 1`,
+            updatedAt: new Date(),
+          }).where(inArray(comments.id, bumpIds))
+        : Promise.resolve(null),
+      dbAttachmentIds.length
+        ? db.update(commentAttachments).set({ commentId: row.id })
+            .where(and(inArray(commentAttachments.id, dbAttachmentIds), eq(commentAttachments.userId, writer.userId), sql`${commentAttachments.commentId} IS NULL`))
+            .returning()
+        : Promise.resolve(null),
+    ]);
+    if (dbAttachmentIds.length && (!linked || linked.length !== dbAttachmentIds.length)) {
+      await Promise.all([
+        db.delete(comments).where(eq(comments.id, row.id)),
+        bumpIds.length
+          ? db.update(comments).set({
+              repliesCount: sql`GREATEST(${comments.repliesCount} - 1, 0)`,
+              updatedAt: new Date(),
+            }).where(inArray(comments.id, bumpIds))
+          : Promise.resolve(null),
+      ]);
+      return c.json({ success: false, code: 'attachment_already_linked', error: 'المرفق مرتبط بتعليق بالفعل' }, 409);
     }
     for (const r of resolvedAttachments) {
       const att = MEM_ATTACHMENTS.get(r.id);
@@ -1326,6 +1345,21 @@ type FoundAttachment = {
   r2Key: string; publicUrl: string; sizeBytes: number;
   width?: number | null; height?: number | null; durationMs?: number | null;
 };
+
+async function findAttachments(ids: string[], useMem: boolean): Promise<Map<string, FoundAttachment>> {
+  const out = new Map<string, FoundAttachment>();
+  if (!ids.length) return out;
+  if (useMem) {
+    for (const id of ids) {
+      const a = MEM_ATTACHMENTS.get(id);
+      if (a) out.set(id, { ...a });
+    }
+    return out;
+  }
+  const rows = await db.select().from(commentAttachments).where(inArray(commentAttachments.id, ids));
+  for (const row of rows) out.set(row.id, row);
+  return out;
+}
 
 async function findAttachment(id: string, useMem: boolean): Promise<FoundAttachment | null> {
   if (useMem) {
