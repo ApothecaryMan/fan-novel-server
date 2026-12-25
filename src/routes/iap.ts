@@ -54,6 +54,33 @@ iapRouter.post('/verify', requireAuth, async (c) => {
   }
 });
 
+const SUBSCRIPTION_PLANS: Record<string, { durationDays: number; label: string }> = {
+  pro_monthly: { durationDays: 30, label: 'monthly' },
+  pro_yearly: { durationDays: 365, label: 'yearly' },
+};
+
+const verifySubscriptionSchema = z.object({
+  purchaseToken: z.string().min(1).max(512),
+  productId: z.enum(['pro_monthly', 'pro_yearly']),
+});
+
+iapRouter.post('/subscriptions/verify', requireAuth, async (c) => {
+  const caller = await getCaller(c);
+  if (!caller.row) return c.json({ error: 'unauthorized' }, 401);
+  if (!stubAllowed()) return c.json({ error: 'play_unavailable' }, 503);
+  const parsed = verifySubscriptionSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: 'invalid subscription receipt' }, 400);
+  const planMeta = SUBSCRIPTION_PLANS[parsed.data.productId];
+  const expiresAt = new Date(Date.now() + planMeta.durationDays * 86_400_000).toISOString();
+  return c.json({
+    success: true,
+    verification: 'stubbed',
+    productId: parsed.data.productId,
+    plan: 'pro',
+    expiresAt,
+  });
+});
+
 iapRouter.post('/webhook', async (c) => {
   if (!stubAllowed()) return c.json({ error: 'play_unavailable' }, 503);
   const secret = getEnv().IAP_WEBHOOK_SECRET ?? '';
@@ -61,7 +88,19 @@ iapRouter.post('/webhook', async (c) => {
   if (!secret || auth !== `Bearer ${secret}`) return c.json({ error: 'unauthorized' }, 401);
   const body = await c.req.json().catch(() => null);
   const type = body?.messageType ?? body?.type ?? '';
-  if (type === 'subscriptionNotification') return c.json({ success: true, ignored: 'subscription' });
+  if (type === 'subscriptionNotification') {
+    const productId = String(body?.subscriptionId ?? body?.productId ?? '');
+    const token = String(body?.purchaseToken ?? body?.token ?? '');
+    if (!token || !SUBSCRIPTION_PLANS[productId]) {
+      return c.json({ success: true, ignored: 'subscription' });
+    }
+    return c.json({
+      success: true,
+      handled: 'subscriptionNotification',
+      productId,
+      verification: 'stubbed',
+    });
+  }
   const token = body?.purchaseToken ?? body?.token ?? '';
   if (!token || type !== 'voidedPurchase') return c.json({ error: 'invalid notification' }, 400);
   if (!isDbAvailable()) return c.json({ error: 'store unavailable' }, 503);
