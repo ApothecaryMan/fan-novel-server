@@ -170,16 +170,16 @@ function ownerMismatch(c: Context, authedSub: string | null, body: unknown) {
  * `null` means "no stored plan yet" (unknown or unclaimed identity) and lets the
  * request continue to the normal parse → resolve → plan-gate sequence.
  */
-async function v2PlanProbe(body: unknown): Promise<{ plan: ReadingPlan | null } | { failure: SyncFailure }> {
+async function v2PlanProbe(body: unknown): Promise<{ plan: ReadingPlan | null; user: SyncUser | null } | { failure: SyncFailure }> {
   const externalId = claimedExternalId(body);
-  if (externalId === null) return { plan: null };
+  if (externalId === null) return { plan: null, user: null };
   try {
     const [row] = await db
-      .select({ readingStatsPlan: users.readingStatsPlan, readingStatsPlanExpiresAt: users.readingStatsPlanExpiresAt })
+      .select(SYNC_USER_COLUMNS)
       .from(users)
       .where(eq(users.externalId, externalId))
       .limit(1);
-    return { plan: row ? effectiveReadingPlan(row, Date.now()) : null };
+    return { plan: row ? effectiveReadingPlan(row, Date.now()) : null, user: row ?? null };
   } catch {
     console.warn(JSON.stringify({ event: 'sync.plan_probe', outcome: 'unavailable' }));
     return { failure: storageUnavailableResponse() };
@@ -243,7 +243,9 @@ async function pushV2(c: Context, body: unknown, authedSub: string | null) {
     return fail(c, contractFailureResponse(error));
   }
 
-  const user = await v2SyncUser(c, payload.user.externalId);
+  const user = probe.user && probe.user.externalId === payload.user.externalId
+    ? probe.user
+    : await v2SyncUser(c, payload.user.externalId);
   if (user instanceof Response) return user;
   const plan = effectiveReadingPlan(user, Date.now());
   if ((plan === 'pro') !== proPayload) {
@@ -295,7 +297,9 @@ async function pullV2(c: Context, body: unknown, authedSub: string | null) {
     return fail(c, contractFailureResponse(error));
   }
 
-  const user = await v2SyncUser(c, payload.user.externalId);
+  const user = probe.user && probe.user.externalId === payload.user.externalId
+    ? probe.user
+    : await v2SyncUser(c, payload.user.externalId);
   if (user instanceof Response) return user;
   const plan = effectiveReadingPlan(user, Date.now());
   if ((plan === 'pro') !== proPayload) {

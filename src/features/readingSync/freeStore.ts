@@ -529,7 +529,7 @@ export async function loadFreeStatsForUser(
   userId: string,
   options?: FreeStatsQueryOptions,
 ): Promise<FreeStats> {
-  const [row] = await db
+  const totalsPromise = db
     .select({
       totalSeconds: sql<number>`COALESCE(SUM(GREATEST(${readingSessions.seconds}, 0)), 0)`,
       completedChapters: sql<number>`COUNT(DISTINCT (${readingSessions.novelId}, ${readingSessions.chapterId})) FILTER (WHERE ${readingSessions.completionSignalPresent} AND ${readingSessions.progressPercent} >= ${COMPLETION_THRESHOLD} AND BTRIM(${readingSessions.novelId}) <> '' AND ${readingSessions.chapterId} > 0)`,
@@ -537,13 +537,13 @@ export async function loadFreeStatsForUser(
     .from(readingSessions)
     .where(eq(readingSessions.userId, userId));
 
-  // int8 aggregates arrive as strings on node-postgres, and a non-numeric or
-  // negative value is normalized by the calculation boundary.
-  const totals = {
-    totalSeconds: Number(row?.totalSeconds ?? 0),
-    uniqueInAppCompletedChapters: Number(row?.completedChapters ?? 0),
-  };
-  if (options?.includeStreaks !== true) return calculateFreeStatsFromTotals(totals);
+  if (options?.includeStreaks !== true) {
+    const [row] = await totalsPromise;
+    return calculateFreeStatsFromTotals({
+      totalSeconds: Number(row?.totalSeconds ?? 0),
+      uniqueInAppCompletedChapters: Number(row?.completedChapters ?? 0),
+    });
+  }
 
   const tzParam = typeof options?.tz === 'string' ? options.tz.trim() : null;
   const offsetParam = typeof options?.tzOffsetMinutes === 'number' ? options.tzOffsetMinutes : null;
@@ -564,34 +564,41 @@ export async function loadFreeStatsForUser(
   // either. SUM(seconds) > 0 keeps a day whose rows only add up with several
   // zero-second rows out, matching the client exactly.
   const activeSeconds = sql`SUM(GREATEST(${readingSessions.seconds}, 0)) > 0`;
-  let dayLabels: string[] = [];
-  if (!useTz) {
-    const days = await db
-      .select({ day: readingSessions.readDay })
-      .from(readingSessions)
-      .where(and(eq(readingSessions.userId, userId), sql`${readingSessions.readDay} <> ''`))
-      .groupBy(readingSessions.readDay)
-      .having(activeSeconds);
-    dayLabels = days.map((r) => String((r as { day?: unknown }).day ?? '')).filter((d) => d.length > 0);
-  } else if (tz !== null) {
-    const dayExpression = sql<string>`to_char((to_timestamp(${readingSessions.ts} / 1000.0) AT TIME ZONE ${tz}), 'YYYY-MM-DD')`;
-    const days = await db
-      .select({ day: dayExpression })
-      .from(readingSessions)
-      .where(eq(readingSessions.userId, userId))
-      .groupBy(dayExpression)
-      .having(activeSeconds);
-    dayLabels = days.map((r) => String((r as { day?: unknown }).day ?? '')).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d));
-  } else if (offset !== null) {
-    const dayExpression = sql<string>`to_char(((to_timestamp(${readingSessions.ts} / 1000.0) AT TIME ZONE 'UTC') + ${offset} * interval '1 minute'), 'YYYY-MM-DD')`;
-    const days = await db
-      .select({ day: dayExpression })
-      .from(readingSessions)
-      .where(eq(readingSessions.userId, userId))
-      .groupBy(dayExpression)
-      .having(activeSeconds);
-    dayLabels = days.map((r) => String((r as { day?: unknown }).day ?? '')).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d));
-  }
+  const daysPromise = !useTz
+    ? db
+        .select({ day: readingSessions.readDay })
+        .from(readingSessions)
+        .where(and(eq(readingSessions.userId, userId), sql`${readingSessions.readDay} <> ''`))
+        .groupBy(readingSessions.readDay)
+        .having(activeSeconds)
+    : tz !== null
+      ? (() => {
+          const dayExpression = sql<string>`to_char((to_timestamp(${readingSessions.ts} / 1000.0) AT TIME ZONE ${tz}), 'YYYY-MM-DD')`;
+          return db
+            .select({ day: dayExpression })
+            .from(readingSessions)
+            .where(eq(readingSessions.userId, userId))
+            .groupBy(dayExpression)
+            .having(activeSeconds);
+        })()
+      : (() => {
+          const dayExpression = sql<string>`to_char(((to_timestamp(${readingSessions.ts} / 1000.0) AT TIME ZONE 'UTC') + ${offset!} * interval '1 minute'), 'YYYY-MM-DD')`;
+          return db
+            .select({ day: dayExpression })
+            .from(readingSessions)
+            .where(eq(readingSessions.userId, userId))
+            .groupBy(dayExpression)
+            .having(activeSeconds);
+        })();
+
+  const [[row], days] = await Promise.all([totalsPromise, daysPromise]);
+  const totals = {
+    totalSeconds: Number(row?.totalSeconds ?? 0),
+    uniqueInAppCompletedChapters: Number(row?.completedChapters ?? 0),
+  };
+  const dayLabels = !useTz
+    ? days.map((r) => String((r as { day?: unknown }).day ?? '')).filter((d) => d.length > 0)
+    : days.map((r) => String((r as { day?: unknown }).day ?? '')).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d));
 
   const dayNumbers = new Set<number>();
   for (const label of dayLabels) {
