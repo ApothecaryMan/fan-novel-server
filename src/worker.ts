@@ -17,6 +17,8 @@ export interface WorkerBindings {
   DECORATIONS?: unknown;
   RATE_LIMITER?: unknown;
   IMAGES?: unknown;
+  KLIPY_API_KEY?: string;
+  GIPHY_API_KEY?: string;
 }
 
 let app: ReturnType<typeof createApp> | null = null;

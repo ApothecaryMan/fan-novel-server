@@ -33,6 +33,10 @@ const envSchema = z.object({
   IAP_WEBHOOK_SECRET: z.string().optional(),
   GOOGLE_PLAY_SERVICE_ACCOUNT: z.string().optional(),
   IAP_ALLOW_STUB: z.enum(['true', 'false']).default('false'),
+  // Comment GIF/sticker proxy (GET /api/v1/media/*). Optional secrets: when
+  // unset, the endpoints answer `configured: false` instead of failing.
+  KLIPY_API_KEY: z.string().optional(),
+  GIPHY_API_KEY: z.string().optional(),
 }).superRefine((value, ctx) => {
   if (value.NODE_ENV !== 'production') return;
   const invalid = (field: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, path: [field], message: 'invalid configuration' });

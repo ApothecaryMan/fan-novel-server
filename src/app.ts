@@ -22,6 +22,7 @@ import { legalRouter } from './routes/legal.js';
 import { appUpdateRouter } from './routes/appUpdate.js';
 import { appConfigRouter } from './routes/appConfig.js';
 import { statsRouter } from './routes/stats.js';
+import { mediaRouter } from './routes/media.js';
 import { rateLimit } from './middleware/rateLimit.js';
 import { edgeCacheComments } from './middleware/edgeCache.js';
 import { checkDb, initDb, isDbAvailable } from './database/db.js';
@@ -56,6 +57,7 @@ export function createApp() {
   app.use('/api/v1/store/*', rateLimit(60));
   app.use('/api/v1/iap/*', rateLimit(60));
   app.use('/api/v1/stats/*', rateLimit(60));
+  app.use('/api/v1/media/*', rateLimit(60));
 
   // Edge cache for anonymous reads. Must run BEFORE the routes so a
   // public read can be served without touching Neon at all. It self-disables
@@ -165,6 +167,7 @@ export function createApp() {
   app.route('/api/v1/app', appUpdateRouter);
   app.route('/api/v1/app', appConfigRouter);
   app.route('/api/v1/stats', statsRouter);
+  app.route('/api/v1/media', mediaRouter);
 
   app.get('/api/v1', (c) => {
     return c.json({
