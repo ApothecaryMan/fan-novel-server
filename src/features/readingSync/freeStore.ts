@@ -119,10 +119,16 @@ export function authoritativePlan(user: { readingStatsPlan?: unknown } | null | 
  * `planStatus`, counters, and durations are display/audit only.
  */
 export function effectiveReadingPlan(
-  user: { readingStatsPlan?: unknown; readingStatsPlanExpiresAt?: unknown } | null | undefined,
+  user: {
+    readingStatsPlan?: unknown;
+    readingStatsPlanStartedAt?: unknown;
+    readingStatsPlanExpiresAt?: unknown;
+  } | null | undefined,
   nowMs: number,
 ): ReadingPlan {
   if (normalizeReadingPlan(user?.readingStatsPlan) !== 'pro') return 'free';
+  const startedAt = (user as { readingStatsPlanStartedAt?: unknown } | null | undefined)?.readingStatsPlanStartedAt;
+  if (typeof startedAt === 'number' && Number.isSafeInteger(startedAt) && nowMs < startedAt) return 'free';
   const expiresAt = (user as { readingStatsPlanExpiresAt?: unknown } | null | undefined)?.readingStatsPlanExpiresAt;
   if (typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt)) return 'free';
   return nowMs < expiresAt ? 'pro' : 'free';

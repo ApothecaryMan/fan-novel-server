@@ -48,6 +48,12 @@ const adminUserColumns = {
   role: users.role,
   isAuthor: users.isAuthor,
   isTranslator: users.isTranslator,
+  readingStatsPlan: users.readingStatsPlan,
+  readingStatsPlanStartedAt: users.readingStatsPlanStartedAt,
+  readingStatsPlanExpiresAt: users.readingStatsPlanExpiresAt,
+  readingStatsPlanDurationDays: users.readingStatsPlanDurationDays,
+  readingStatsPlanStatus: users.readingStatsPlanStatus,
+  readingStatsRenewalCount: users.readingStatsRenewalCount,
   createdAt: users.createdAt,
 } as const;
 
@@ -56,11 +62,19 @@ type AdminUserRow = { [K in keyof typeof adminUserColumns]: typeof users.$inferS
 
 /** Accepts the narrow projection or a full row, so both read paths share it. */
 function publicUser(u: AdminUserRow) {
+  const nowMs = Date.now();
   return {
     id: u.id, externalId: u.externalId, email: u.email, username: u.username,
     displayName: u.displayName, avatarUrl: u.avatarUrl, bannerUrl: u.bannerUrl,
     bio: u.bio ?? null,
     role: u.role, isAuthor: u.isAuthor, isTranslator: u.isTranslator,
+    readingStatsPlan: u.readingStatsPlan ?? 'free',
+    readingStatsPlanStartedAt: u.readingStatsPlanStartedAt ?? null,
+    readingStatsPlanExpiresAt: u.readingStatsPlanExpiresAt ?? null,
+    readingStatsPlanDurationDays: u.readingStatsPlanDurationDays ?? 0,
+    readingStatsPlanStatus: u.readingStatsPlanStatus ?? 'free',
+    readingStatsRenewalCount: u.readingStatsRenewalCount ?? 0,
+    effectivePlan: effectiveReadingPlan(u, nowMs),
     createdAt: u.createdAt?.toISOString() ?? null,
   };
 }
@@ -93,6 +107,10 @@ adminRouter.get('/users', async (c) => {
   const limit = parseBoundedInt(c.req.query('limit'), 20, 1, 100);
   if (limit === null) return c.json({ error: 'invalid limit' }, 400);
   const q = (c.req.query('q') ?? '').trim().slice(0, 100);
+  const planFilter = (c.req.query('plan') ?? '').trim().toLowerCase();
+  if (planFilter !== '' && planFilter !== 'pro' && planFilter !== 'free') {
+    return c.json({ error: 'invalid plan filter' }, 400);
+  }
   const roleFilter = parseAdminUserRoles(c.req.query('roles'));
   if (roleFilter.invalid !== null) return c.json({ error: 'invalid role filter' }, 400);
   const roleClauses = roleFilter.roles.map((role) => {
@@ -104,6 +122,12 @@ adminRouter.get('/users', async (c) => {
     }
   });
   const roleWhere = roleClauses.length > 0 ? or(...roleClauses) : undefined;
+  const nowMs = Date.now();
+  const planWhere = planFilter === 'pro'
+    ? and(eq(users.readingStatsPlan, 'pro'), sql`${users.readingStatsPlanExpiresAt} > ${nowMs}`)
+    : planFilter === 'free'
+      ? or(eq(users.readingStatsPlan, 'free'), sql`${users.readingStatsPlanExpiresAt} IS NULL OR ${users.readingStatsPlanExpiresAt} <= ${nowMs}`)
+      : undefined;
   // Escaped once: the three patterns are built from the same term.
   const pattern = q ? `%${escapeLikePattern(q)}%` : '';
   const searchWhere = q
@@ -113,7 +137,8 @@ adminRouter.get('/users', async (c) => {
         ilike(users.displayName, pattern),
       )
     : undefined;
-  const where = roleWhere && searchWhere ? and(roleWhere, searchWhere) : roleWhere ?? searchWhere;
+  const clauses = [roleWhere, planWhere, searchWhere].filter((x): x is NonNullable<typeof x> => Boolean(x));
+  const where = clauses.length > 1 ? and(...clauses) : clauses[0];
   try {
     // One round trip: the window count rides along with the page instead of
     // costing a second sequential query. `.where(undefined)` is valid here.
@@ -281,8 +306,9 @@ adminRouter.put('/requests/:id', async (c) => {
 
 const readingPlanGrantSchema = z.object({
   plan: z.enum(['pro', 'free']),
-  durationDays: z.number().int().positive().max(365).optional().default(30),
+  durationDays: z.number().int().positive().max(3650).optional().default(30),
   reason: z.string().trim().min(1).max(500),
+  startsAt: z.number().int().positive().max(9007199254740991).optional(),
 });
 
 // POST /api/v1/admin/users/:id/reading-plan — manual grant/revoke (no billing).
@@ -290,8 +316,8 @@ const readingPlanGrantSchema = z.object({
 // users row and its subscription_events audit row commit together or not at
 // all. The CTE's `SELECT ... FOR UPDATE` row-locks implicitly, serializing
 // concurrent grants so the second reads the first grant's expiry as its base
-// (max(now, expiry)). A crash between the UPDATE and the INSERT is impossible.
-// Retries are additive by contract in v1: each grant intent extends again.
+// (max(now, expiry)). If `startsAt` is in the future, the grant starts at
+// `startsAt` and ends at `startsAt + durationDays`.
 // Works on both drivers (pg and neon-http): one statement, no transaction.
 adminRouter.post('/users/:id/reading-plan', async (c) => {
   if (!isDbAvailable()) return c.json({ error: 'database not configured' }, 503);
@@ -304,6 +330,7 @@ adminRouter.post('/users/:id/reading-plan', async (c) => {
   const durationDays = parsed.data.durationDays ?? 30;
   const durationMs = durationDays * 86_400_000;
   const reason = parsed.data.reason;
+  const requestedStartMs = parsed.data.startsAt ?? null;
   try {
     const rowsOf = (result: unknown): Record<string, unknown>[] => {
       if (Array.isArray(result)) return result as Record<string, unknown>[];
@@ -319,6 +346,7 @@ adminRouter.post('/users/:id/reading-plan', async (c) => {
         ),
         upd AS (
           UPDATE users u SET reading_stats_plan = 'free',
+            reading_stats_plan_started_at = NULL,
             reading_stats_plan_expires_at = NULL,
             reading_stats_grace_until = NULL,
             reading_stats_plan_status = 'cancelled',
@@ -340,7 +368,7 @@ adminRouter.post('/users/:id/reading-plan', async (c) => {
       const row = rows[0];
       if (!row) return c.json({ error: 'المستخدم غير موجود' }, 404);
       const effectivePlan = effectiveReadingPlan(
-        { readingStatsPlan: row.plan, readingStatsPlanExpiresAt: null }, Date.now());
+        { readingStatsPlan: row.plan, readingStatsPlanStartedAt: null, readingStatsPlanExpiresAt: null }, Date.now());
       console.log(JSON.stringify({
         event: 'reading_plan.revoke',
         userId: id,
@@ -352,6 +380,7 @@ adminRouter.post('/users/:id/reading-plan', async (c) => {
       return c.json({
         success: true,
         effectivePlan,
+        planStartedAt: null,
         planExpiresAt: null,
         planStatus: row.status,
       });
@@ -371,10 +400,14 @@ adminRouter.post('/users/:id/reading-plan', async (c) => {
       ),
       base AS (
         SELECT *,
-          CASE WHEN prev_expires IS NOT NULL AND prev_expires > now_ms
+          CASE WHEN ${requestedStartMs}::bigint IS NOT NULL AND ${requestedStartMs}::bigint > now_ms
+               THEN ${requestedStartMs}::bigint
+               WHEN prev_expires IS NOT NULL AND prev_expires > now_ms
                     AND prev_expires <= 9007199254740991
                THEN prev_expires ELSE now_ms END AS base_ms,
-          CASE WHEN prev_expires IS NOT NULL AND prev_expires > now_ms
+          CASE WHEN ${requestedStartMs}::bigint IS NOT NULL AND ${requestedStartMs}::bigint > now_ms
+               THEN ${requestedStartMs}::bigint
+               WHEN prev_expires IS NOT NULL AND prev_expires > now_ms
                     AND prev_expires <= 9007199254740991
                     AND started IS NOT NULL AND started <= 9007199254740991
                THEN started ELSE now_ms END AS started_ms
@@ -393,6 +426,7 @@ adminRouter.post('/users/:id/reading-plan', async (c) => {
           updated_at = now()
         FROM base b WHERE u.id = b.id
         RETURNING u.id, u.reading_stats_plan AS plan,
+          u.reading_stats_plan_started_at AS started_at,
           u.reading_stats_plan_expires_at AS expires_at,
           u.reading_stats_plan_status AS status,
           b.prev_expires, b.now_ms, (b.has_history OR b.renewals > 0) AS had_history
@@ -404,27 +438,30 @@ adminRouter.post('/users/:id/reading-plan', async (c) => {
           ${actorId}::uuid, prev_expires, expires_at, ${durationDays}, ${reason}, now_ms FROM upd
         RETURNING id
       )
-      SELECT id, plan, expires_at, status, prev_expires, now_ms, had_history,
+      SELECT id, plan, started_at, expires_at, status, prev_expires, now_ms, had_history,
         (SELECT count(*)::int FROM ev) AS events FROM upd
     `);
     const rows = rowsOf(result);
     const row = rows[0];
     if (!row) return c.json({ error: 'المستخدم غير موجود' }, 404);
+    const startedAt = row.started_at === null || row.started_at === undefined ? null : Number(row.started_at);
     const expiresAt = row.expires_at === null || row.expires_at === undefined ? null : Number(row.expires_at);
     const eventType = row.had_history === true ? 'renew' : 'grant';
     const effectivePlan = effectiveReadingPlan(
-      { readingStatsPlan: row.plan, readingStatsPlanExpiresAt: expiresAt }, Date.now());
+      { readingStatsPlan: row.plan, readingStatsPlanStartedAt: startedAt, readingStatsPlanExpiresAt: expiresAt }, Date.now());
     console.log(JSON.stringify({
       event: 'reading_plan.grant',
       userId: id,
       plan: parsed.data.plan,
       durationDays,
+      startedAt,
       expiresAt,
       actor: actorId,
     }));
     return c.json({
       success: true,
       effectivePlan,
+      planStartedAt: startedAt,
       planExpiresAt: expiresAt,
       planStatus: row.status,
     });
